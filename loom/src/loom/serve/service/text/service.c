@@ -761,9 +761,12 @@ static iree_status_t loom_serve_text_submit_epoch(
       }
     } else {
       // Memory is being returned; the pool or residency wakes this service.
-      // Ask the model to release idle caches meanwhile.
+      // Ask the model to release idle caches once per wait episode so an empty
+      // reclaim cannot spin the owner thread.
       service->epoch.count = 0;
-      service->pool.trim.pending = true;
+      if (service->pool.wait.count == 1) {
+        service->pool.trim.pending = true;
+      }
     }
     loom_serve_text_observe(service, "memory_wait");
     IREE_TRACE_ZONE_END(z0);

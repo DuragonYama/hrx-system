@@ -1407,6 +1407,9 @@ static iree_status_t loom_runtime_residency_request_history(
                                            &budget)) {
     return iree_ok_status();
   }
+  if (!additional_state) {
+    budget.state_capacity += budget.reserve;
+  }
   const loom_runtime_residency_forecast_t* request =
       state ? state->forecast : NULL;
   uint64_t minimum_bytes = 0;

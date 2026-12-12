@@ -345,16 +345,18 @@ iree_status_t loom_serve_text_prefix_cache_submit(
       const bool unchanged_restored =
           restored && loom_serve_text_prefix_reference_unchanged(
                           &request->restored, ancestor);
-      if (created || (predecessor && unchanged_restored)) {
-        // Advance only the exact unchanged request-associated frontier. A
+      const bool protected_tier = ancestor && (ancestor->shared || ancestor->tail);
+      if (!protected_tier && (created || (predecessor && unchanged_restored))) {
+        // Advance only the exact unchanged request-associated chunk frontier. A
         // restored descendant additionally leaves its predecessor in place.
         if (!loom_serve_text_prefix_cache_eligible(ancestor, protected_entry)) {
           return iree_ok_status();
         }
         entry = ancestor;
-      } else if (restored && !predecessor) {
-        // Preserve the shared root this request restored and let its late
-        // frontier replace the least recently used independent branch.
+      } else if ((protected_tier && (created || restored)) ||
+                 (restored && !predecessor)) {
+        // Preserve shared system-prompt / tail checkpoints and shared roots;
+        // let the later chunk frontier replace the lowest-tier LRU entry.
         entry = loom_serve_text_prefix_cache_oldest(cache, protected_entry,
                                                     ancestor);
       } else if (!ancestor) {

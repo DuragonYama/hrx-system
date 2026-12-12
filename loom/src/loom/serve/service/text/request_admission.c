@@ -102,11 +102,17 @@ iree_status_t loom_serve_text_submit_reclaim(loom_serve_text_service_t* service,
                             .released_bytes};
   IREE_RETURN_IF_ERROR(loom_serve_text_model_submit_reclaim(service->model));
   service->pool.trim.pending = false;
-  *out_progress = true;
   if (loom_serve_text_model_is_reclaiming(service->model)) {
+    *out_progress = true;
     return loom_serve_text_collect_reclaim(service, out_progress);
   }
-  service->pool.trim.result.released_bytes = 0;
+  const uint64_t released_bytes =
+      loom_serve_text_model_memory_statistics(service->model).released_bytes -
+      service->pool.trim.result.released_bytes;
+  service->pool.trim.result.released_bytes = released_bytes;
+  if (released_bytes > 0) {
+    *out_progress = true;
+  }
   loom_serve_text_record_trim(service);
   return iree_ok_status();
 }
