@@ -54,7 +54,7 @@ class PrefixCacheTest : public SourceTextServiceTest {
               bool* out_submitted, bool* out_evicted) {
     loom_runtime_execution_frontier_t frontier;
     IREE_ASSERT_OK(loom_serve_text_prefix_cache_submit(
-        &cache_, &chat_, row, count, tokens.data(), capture_start,
+        &cache_, &chat_, row, count, tokens.data(), nullptr, 0, capture_start,
         extension_start, /*tail=*/false, request, protected_entry, out_evicted,
         &frontier));
     *out_submitted = frontier.semaphores[0] != nullptr;
@@ -112,7 +112,7 @@ TEST_F(PrefixCacheTest,
   auto divergent = tokens;
   divergent[12] = 2;
   loom_serve_text_prefix_entry_t* selected = loom_serve_text_prefix_cache_find(
-      &cache_, &chat_, divergent.size(), divergent.data());
+      &cache_, &chat_, divergent.size(), divergent.data(), nullptr, 0);
   ASSERT_EQ(selected, &cache_.entries[0]);
   EXPECT_EQ(selected->count, 12u);
 

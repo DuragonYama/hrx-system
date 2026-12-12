@@ -391,27 +391,59 @@ static iree_host_size_t loom_serve_text_environment_size(
   return (iree_host_size_t)value;
 }
 
+// Adjusts an absolute pause position so it never splits a projected image span.
+// Advancing past the image captures the complete image in the prefix checkpoint
+// so follow-up turns skip re-running the vision projector; if advancing would
+// reach the prompt end, falls back to the span start or disables the pause.
+static iree_host_size_t loom_serve_text_prefix_pause_avoid_media(
+    const loom_serve_text_session_t* session, iree_host_size_t abs_pause,
+    iree_host_size_t min_abs, iree_host_size_t max_abs) {
+  for (iree_host_size_t i = 0; i < session->request.input.media_span_count;
+       ++i) {
+    const loom_serve_text_media_span_t* span =
+        &session->request.input.media_spans[i];
+    const iree_host_size_t span_begin = span->input_offset;
+    const iree_host_size_t span_end = span_begin + span->input_count;
+    if (span_begin >= abs_pause) {
+      break;
+    }
+    if (abs_pause < span_end) {
+      if (span_end <= max_abs) {
+        return span_end;
+      }
+      return span_begin >= min_abs ? span_begin : 0;
+    }
+  }
+  return abs_pause;
+}
+
 // Input-relative position where a replayed prompt pauses once so the prefix
 // cache can retain a frontier the client's next turn still shares. Row
-// continuations hold only suffix IDs and image prompts keep ordinary chunking.
+// continuations hold only suffix IDs and keep ordinary chunking.
 static iree_host_size_t loom_serve_text_prefix_pause(
     const loom_serve_text_service_t* service,
     const loom_serve_text_session_t* session) {
   const iree_host_size_t tail = service->prefix_pause.tail;
   if (!tail || !service->prefixes.capacity ||
       service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE ||
-      session->request.chat.images.count ||
       session->request.retained_count != session->request.input.origin ||
       session->request.input.count <= tail) {
     return 0;
   }
-  const iree_host_size_t pause = session->request.input.count - tail;
-  if (pause < service->prefix_pause.minimum ||
-      session->request.input.origin + pause <
-          service->pool.geometry.block_size) {
+  const iree_host_size_t origin = session->request.input.origin;
+  const iree_host_size_t total = origin + session->request.input.count;
+  const iree_host_size_t min_abs = iree_max(
+      origin + service->prefix_pause.minimum, service->pool.geometry.block_size);
+  iree_host_size_t abs_pause = total - tail;
+  if (abs_pause < min_abs) {
     return 0;
   }
-  return pause;
+  abs_pause = loom_serve_text_prefix_pause_avoid_media(session, abs_pause,
+                                                       min_abs, total - 1);
+  if (!abs_pause || abs_pause < min_abs || abs_pause >= total) {
+    return 0;
+  }
+  return abs_pause - origin;
 }
 
 // Unconsumed input IDs before the row's pause, or zero once it has passed.
@@ -897,8 +929,10 @@ static iree_status_t loom_serve_text_capture_prefix(
     status = loom_serve_text_prefix_cache_submit(
         &service->prefixes, &session->request.chat, session->row, count,
         iree_vm_buffer_const_data(session->request.input.storage),
-        capture_start, extension_start, tail, &session->request.prefix,
-        service->pending.prepared.prefix, &evicted, &frontier);
+        session->request.input.media_spans,
+        session->request.input.media_span_count, capture_start, extension_start,
+        tail, &session->request.prefix, service->pending.prepared.prefix,
+        &evicted, &frontier);
     service->pool.trim.pending |= evicted;
     if (iree_status_is_ok(status) && frontier.semaphores[0]) {
       service->completion.frontier = frontier;

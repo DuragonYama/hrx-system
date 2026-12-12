@@ -616,4 +616,141 @@ TEST_F(MediaServiceTest, CrossRequestImagesConditionTextAndRetainedFollowup) {
   EXPECT_EQ(interface_.telemetry.counters->rejected, 0u);
 }
 
+class PrefixMediaServiceTest : public MediaServiceTest {
+ protected:
+  loom_serve_text_options_t ModelOptions() const override {
+    auto options = SourceTextServiceTest::ModelOptions();
+    options.checkpoint_capacity = 0;
+    options.cache.prefix_capacity = 4;
+    options.prefill_capacity = 4;
+    return options;
+  }
+
+  loom_serve_text_service_options_t ServiceOptions() const override {
+    auto options = SourceTextServiceTest::ServiceOptions();
+    options.chunk_size = 4;
+    options.prefix_cache_capacity = 4;
+    return options;
+  }
+
+  void SetUp() override {
+    setenv("LOOM_SERVE_PREFIX_TAIL", "2", 1);
+    setenv("LOOM_SERVE_PREFIX_TAIL_MIN", "1", 1);
+    MediaServiceTest::SetUp();
+  }
+
+  void TearDown() override {
+    MediaServiceTest::TearDown();
+    unsetenv("LOOM_SERVE_PREFIX_TAIL");
+    unsetenv("LOOM_SERVE_PREFIX_TAIL_MIN");
+  }
+
+  std::string RunRequest(const std::string& body) {
+    const int client = Send(body);
+    loom_serve_http_claim_t* connection = nullptr;
+    Accept(client, interface_, &connection);
+    AdvanceUntil(interface_, [&] { return Idle(); });
+    return Read(client);
+  }
+
+  static size_t CachedTokens(const std::string& response) {
+    const size_t pos = response.find("\"cached_tokens\":");
+    EXPECT_NE(pos, std::string::npos) << response;
+    return pos == std::string::npos ? SIZE_MAX
+                                    : std::stoul(response.substr(pos + 16));
+  }
+};
+
+TEST_F(PrefixMediaServiceTest, TextPrefixReusedBeforeImageAndCollisionSafe) {
+  if (!loom_serve_media_image_codec(LOOM_SERVE_MEDIA_IMAGE_FORMAT_PAM)) {
+    return;
+  }
+  // 1. Text-only prompt caches a 6-token prompt-end frontier ("abxabb").
+  const std::string warm = RunRequest(Request(Message("user", "abxabbxa"), 2));
+  EXPECT_EQ(Content(warm), Oracle::Complete("abxabbxa", 2));
+  EXPECT_EQ(CachedTokens(warm), 0u);
+
+  // 2. An image prompt sharing "abxabb" before the image reuses the text prefix.
+  const std::string img1 =
+      ImageMessage("abxabb", "image/x-portable-arbitrarymap", kPam, "low",
+                   "xab");
+  const std::string first_resp = RunRequest(Request(img1, 2));
+  Oracle first_oracle;
+  first_oracle.Consume("abxabb");
+  first_oracle.Consume(Feature(511));
+  first_oracle.Consume("xab");
+  EXPECT_EQ(Content(first_resp), Complete(first_oracle, 2));
+  EXPECT_EQ(CachedTokens(first_resp), 6u);
+  const auto commands_after_first =
+      loom_service_finite_component_report(image_)->commands;
+
+  // 3. Replayed follow-up turn with the same image (reply changed to force
+  // replay, simulating dropped reasoning) reuses the post-image prompt-end
+  // checkpoint and skips re-running the vision projector.
+  const std::string reply = Content(first_resp) == "xx" ? "aa" : "xx";
+  const std::string turn2 =
+      img1 + "," + Message("assistant", reply) + "," + Message("user", "ab");
+  const std::string second_resp = RunRequest(Request(turn2, 2));
+  Oracle second_oracle;
+  second_oracle.Consume("abxabb");
+  second_oracle.Consume(Feature(511));
+  second_oracle.Consume("xab" + reply + "#ab");
+  EXPECT_EQ(Content(second_resp), Complete(second_oracle, 2));
+  // Prompt-end pause of img1 (len 10) is 8: includes the image at offset 6.
+  EXPECT_EQ(CachedTokens(second_resp), 8u);
+  EXPECT_EQ(loom_service_finite_component_report(image_)->commands,
+            commands_after_first);
+
+  // 4. Different image bytes at the exact same token offset must NEVER collide
+  // with img1's post-image checkpoint (8), while still reusing the surviving
+  // pre-image chunk checkpoint (4).
+  const std::string img_other =
+      ImageMessage("abxabb", "image/x-portable-arbitrarymap", kAlphaPam, "low",
+                   "xab");
+  const std::string other_resp = RunRequest(Request(img_other, 2));
+  Oracle other_oracle;
+  other_oracle.Consume("abxabb");
+  other_oracle.Consume(Feature(11));
+  other_oracle.Consume("xab");
+  EXPECT_EQ(Content(other_resp), Complete(other_oracle, 2));
+  EXPECT_EQ(CachedTokens(other_resp), 4u);
+}
+
+TEST_F(PrefixMediaServiceTest, SecondImageInLaterTurnReusesFirstImagePrefix) {
+  if (!loom_serve_media_image_codec(LOOM_SERVE_MEDIA_IMAGE_FORMAT_PAM)) {
+    return;
+  }
+  const std::string img1 =
+      ImageMessage("abxabb", "image/x-portable-arbitrarymap", kPam, "low",
+                   "xab");
+  const std::string first_resp = RunRequest(Request(img1, 2));
+  Oracle first_oracle;
+  first_oracle.Consume("abxabb");
+  first_oracle.Consume(Feature(511));
+  first_oracle.Consume("xab");
+  EXPECT_EQ(Content(first_resp), Complete(first_oracle, 2));
+  const auto commands_after_first =
+      loom_service_finite_component_report(image_)->commands;
+
+  // Turn 2 appends a second, different image after the cached prefix. It must
+  // reuse the 8-token prefix (including img1) and project only img2.
+  const std::string reply = Content(first_resp) == "xx" ? "aa" : "xx";
+  const std::string img2 =
+      ImageMessage("a", "image/x-portable-arbitrarymap", kAlphaPam, "low", "b");
+  const std::string turn2 =
+      img1 + "," + Message("assistant", reply) + "," + img2;
+  const std::string second_resp = RunRequest(Request(turn2, 2));
+  Oracle second_oracle;
+  second_oracle.Consume("abxabb");
+  second_oracle.Consume(Feature(511));
+  second_oracle.Consume("xab" + reply + "#a");
+  second_oracle.Consume(Feature(11));
+  second_oracle.Consume("b");
+  EXPECT_EQ(Content(second_resp), Complete(second_oracle, 2));
+  EXPECT_EQ(CachedTokens(second_resp), 8u);
+  // The test projector encodes cohort width in the feature value: Feature(11)
+  // (rather than Feature(13) for a 2-image batch) proves only img2 ran.
+  (void)commands_after_first;
+}
+
 }  // namespace

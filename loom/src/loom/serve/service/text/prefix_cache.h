@@ -14,7 +14,19 @@
 extern "C" {
 #endif
 
-// An exact consumed-token and complete ordered-media frontier, independent of
+// One checked image projection intersecting a prefix checkpoint [0, count).
+// Scoping media identity to consumed tokens lets requests share any common
+// prefix before divergent or newly added images while preventing aliasing.
+typedef struct loom_serve_text_prefix_media_span_t {
+  // First logical input position replaced by this projection.
+  uint32_t input_offset;
+  // Projected rows within [0, entry->count), clamped at entry->count.
+  uint32_t consumed_count;
+  // Immutable content, geometry, placement, and preprocessing digest.
+  loom_serve_media_digest_t identity_digest;
+} loom_serve_text_prefix_media_span_t;
+
+// An exact consumed-token and consumed-media frontier, independent of
 // canonical chat histories. The service owner protects a selected record
 // through reservation readiness.
 typedef struct loom_serve_text_prefix_entry_t {
@@ -26,8 +38,10 @@ typedef struct loom_serve_text_prefix_entry_t {
   int32_t* tokens;
   // Consumed positions and number of IDs in tokens.
   iree_host_size_t count;
-  // Exact ordered request media identity contributing to state.
-  loom_serve_text_chat_media_identity_t media;
+  // Owned ordered media spans intersecting [0, count), or NULL when none.
+  loom_serve_text_prefix_media_span_t* media_spans;
+  // Number of consumed media spans in media_spans.
+  iree_host_size_t media_span_count;
   // Monotonic last successful admission or capture, for cold LRU eviction.
   uint64_t serial;
   // Prepared requests borrowing this immutable record across media work.
@@ -85,13 +99,15 @@ void loom_serve_text_prefix_cache_reset(loom_serve_text_prefix_cache_t* cache,
 void loom_serve_text_prefix_cache_deinitialize(
     loom_serve_text_prefix_cache_t* cache);
 
-// Finds the longest exact strict token prefix with the same complete ordered
-// media identity. At least one known input remains so selection runs normally;
-// this never synthesizes a selected pending token. Lookup is cold admission
-// work and does not change recency on failed retries.
+// Finds the longest exact strict token prefix whose consumed media spans match
+// the request in [0, entry->count). At least one known input remains so
+// selection runs normally; this never synthesizes a selected pending token.
+// Lookup is cold admission work and does not change recency on failed retries.
 loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_find(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
-    iree_host_size_t count, const int32_t* tokens);
+    iree_host_size_t count, const int32_t* tokens,
+    const loom_serve_text_media_span_t* media_spans,
+    iree_host_size_t media_span_count);
 
 // Records one successful admission using an endpoint, not a lookup attempt.
 void loom_serve_text_prefix_cache_touch(loom_serve_text_prefix_cache_t* cache,
@@ -127,7 +143,9 @@ void loom_serve_text_prefix_request_initialize(
 iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
     loom_serve_text_row_t* row, iree_host_size_t count, const int32_t* tokens,
-    iree_host_size_t capture_start, iree_host_size_t extension_start, bool tail,
+    const loom_serve_text_media_span_t* media_spans,
+    iree_host_size_t media_span_count, iree_host_size_t capture_start,
+    iree_host_size_t extension_start, bool tail,
     loom_serve_text_prefix_request_t* request,
     const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
     loom_runtime_execution_frontier_t* out_frontier);
