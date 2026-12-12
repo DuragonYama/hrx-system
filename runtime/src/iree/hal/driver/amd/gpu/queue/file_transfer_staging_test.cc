@@ -502,10 +502,9 @@ class FileTransferStagingTest : public MemoryBackendTest,
     PumpUntil([&] { return queue_.host_owners == 0; });
     ExpectCompletion(IREE_STATUS_OK);
     EXPECT_EQ(file_failures_, 0u);
-    // Submit holds every copy until this point. Overlapping windows and
-    // writes with file I/O still to perform must close separately.
-    EXPECT_EQ(queue_.boundaries,
-              GetParam() || queue_.copies.size() > 1 ? 2u : 1u);
+    // Submit holds every copy until this point. Empty after-barriers skip the
+    // terminal zero-count native submission, leaving only the initial boundary.
+    EXPECT_EQ(queue_.boundaries, 1u);
     if (GetParam()) {
       // Close the caller's exclusive handle before reopening the completed
       // file.
@@ -1204,7 +1203,7 @@ TEST_P(FileTransferStagingTest, FailedQueueDoesNotPoisonSharedFileStaging) {
   uint64_t observed = 0;
   IREE_ASSERT_OK(iree_hal_semaphore_query(completed, &observed));
   EXPECT_EQ(observed, 1u);
-  EXPECT_EQ(other.boundaries, GetParam() ? 2u : 1u);
+  EXPECT_EQ(other.boundaries, 1u);
   EXPECT_EQ(
       std::memcmp(buffer_contents_ + 4096, expected_.data(), expected_.size()),
       0);
