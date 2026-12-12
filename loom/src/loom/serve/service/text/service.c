@@ -485,8 +485,54 @@ static iree_host_size_t loom_serve_text_prefix_tail_pause(
   return pause;
 }
 
+// Input-relative position of the final chunk-aligned boundary before prompt end
+// when continuation epochs could otherwise chain the trailing partial chunk in
+// the same host turn and skip extending the chunk checkpoint into the last
+// chunk. Returns zero when continuation is inactive or no such boundary exists.
+static iree_host_size_t loom_serve_text_prefix_chunk_pause(
+    const loom_serve_text_service_t* service,
+    const loom_serve_text_session_t* session) {
+  if (!service->prefixes.capacity ||
+      service->scheduling.continuation_epochs <= 1 ||
+      service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE ||
+      session->request.retained_count != session->request.input.origin) {
+    return 0;
+  }
+  const iree_host_size_t chunk = service->scheduling.chunk_size;
+  const iree_host_size_t window =
+      chunk * service->scheduling.continuation_epochs;
+  const iree_host_size_t origin = session->request.input.origin;
+  const iree_host_size_t total = origin + session->request.input.count;
+  if (!chunk || session->request.input.count <= window || total <= chunk) {
+    return 0;
+  }
+  const iree_host_size_t abs_pause = ((total - 1) / chunk) * chunk;
+  const iree_host_size_t min_abs =
+      iree_max(origin + 1, service->pool.geometry.block_size);
+  if (abs_pause < min_abs || abs_pause >= total) {
+    return 0;
+  }
+  if (loom_serve_text_prefix_pause_avoid_media(session, abs_pause, min_abs,
+                                               total - 1) != abs_pause) {
+    return 0;
+  }
+  const iree_host_size_t pause = abs_pause - origin;
+  const iree_host_size_t sys_pause =
+      loom_serve_text_prefix_system_pause(service, session);
+  if (sys_pause && pause <= sys_pause) {
+    return 0;
+  }
+  const iree_host_size_t tail_pause =
+      loom_serve_text_prefix_tail_pause(service, session);
+  if (tail_pause && pause >= tail_pause) {
+    return 0;
+  }
+  return pause;
+}
+
 // Unconsumed input IDs before the row's next pause (system boundary first, then
-// prompt-end tail), or zero once all pauses have passed.
+// final continuation chunk boundary, then prompt-end tail), or zero once all
+// pauses have passed.
 static iree_host_size_t loom_serve_text_prefix_pause_remaining(
     const loom_serve_text_service_t* service,
     const loom_serve_text_session_t* session) {
@@ -495,6 +541,11 @@ static iree_host_size_t loom_serve_text_prefix_pause_remaining(
       loom_serve_text_prefix_system_pause(service, session);
   if (sys_pause > offset) {
     return sys_pause - offset;
+  }
+  const iree_host_size_t chunk_pause =
+      loom_serve_text_prefix_chunk_pause(service, session);
+  if (chunk_pause > offset) {
+    return chunk_pause - offset;
   }
   const iree_host_size_t tail_pause =
       loom_serve_text_prefix_tail_pause(service, session);
@@ -1019,7 +1070,11 @@ static iree_status_t loom_serve_text_capture_prefix(
         continue;
       }
       // Stable semantic thresholds choose naturally retired frontiers without
-      // making cache policy depend on the physical scheduling cut.
+      // making cache policy depend on the physical scheduling cut. When a
+      // continuation-enabled request still retires within one chunk of the
+      // prompt end (for example under an adaptive scheduling quantum), allow
+      // extending the late frontier into that final chunk so cached replays do
+      // not re-prefill more than one chunk.
       const iree_host_size_t window = service->scheduling.chunk_size *
                                       service->scheduling.continuation_epochs;
       const iree_host_size_t input_count =
@@ -1027,8 +1082,12 @@ static iree_status_t loom_serve_text_capture_prefix(
       const iree_host_size_t capture_start =
           session->request.input.origin +
           iree_min(session->request.input.count, window);
+      const iree_host_size_t extension_window =
+          input_count - count <= service->scheduling.chunk_size
+              ? service->scheduling.chunk_size
+              : window;
       const iree_host_size_t extension_start =
-          input_count - iree_min(input_count, window);
+          input_count - iree_min(input_count, extension_window);
       bool evicted = false;
       loom_runtime_execution_frontier_t frontier;
       status = loom_serve_text_prefix_cache_submit(

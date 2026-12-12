@@ -485,4 +485,56 @@ TEST_F(PrefixServiceTest, SharedSystemPromptSurvivesTailChurnAndReplacesChunk) {
   ExpectResponse(r4, sys + "bbabxa", 2, 10);
 }
 
+TEST_F(PrefixServiceTest,
+       ContinuationEpochsExtendsLateChunkFrontierIntoFinalChunk) {
+  ScopedPrefixPause pause("0", "1");
+  IREE_ASSERT_OK(loom_serve_text_model_free(model_));
+  model_ = nullptr;
+  auto model_options = ModelOptions();
+  model_options.prefill_capacity = 4;
+  model_options.draft_depth = 3;
+  IREE_ASSERT_OK(loom_serve_text_model_allocate(
+      device_, storage_owner_, &model_options, host_allocator_, &model_));
+
+  auto options = ServiceOptions();
+  options.chunk_size = 4;
+  options.continuation_epochs = 2;
+  options.scheduling_quantum = 1;
+  options.prefix_cache_capacity = 2;
+  loom_serve_text_service_t* service = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_service_allocate(model_, &options, nullptr,
+                                                  host_allocator_, &service));
+  const auto interface = loom_serve_text_service_interface(service);
+  Observe(interface);
+
+  // 22-token prompt with chunk_size=4 and continuation_epochs=2 (window=8).
+  // Under a tight scheduling quantum, turns retire on 4-token chunk boundaries.
+  // The late chunk frontier must extend to 20 (leaving 2 < chunk_size tail
+  // tokens) instead of stopping at 16 (leaving 6 > chunk_size tail tokens).
+  const std::string prompt = "abxabbxaxabbxaxabbxaxa";
+  const int first_client = Send(Request(Message("user", prompt), 2));
+  loom_serve_http_claim_t* first_connection = nullptr;
+  ASSERT_NO_FATAL_FAILURE(Accept(first_client, interface, &first_connection));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface, [&] {
+    const auto s = interface.snapshot(interface.runtime.self);
+    return !s.active_requests && !s.queued_requests &&
+           !interface.runtime.vtable->is_pending(interface.runtime.self);
+  }));
+  ExpectResponse(Read(first_client), prompt, 2, 0);
+
+  const std::string replay = prompt.substr(0, 20) + "bb";
+  const int second_client = Send(Request(Message("user", replay), 2));
+  loom_serve_http_claim_t* second_connection = nullptr;
+  ASSERT_NO_FATAL_FAILURE(Accept(second_client, interface, &second_connection));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface, [&] {
+    const auto s = interface.snapshot(interface.runtime.self);
+    return !s.active_requests && !s.queued_requests &&
+           !interface.runtime.vtable->is_pending(interface.runtime.self);
+  }));
+  ExpectResponse(Read(second_client), replay, 2, 20);
+
+  interface.runtime.vtable->set_observer(interface.runtime.self, {});
+  loom_serve_text_service_free(service, IREE_STATUS_OK);
+}
+
 }  // namespace
