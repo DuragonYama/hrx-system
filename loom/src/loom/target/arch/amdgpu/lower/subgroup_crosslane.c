@@ -6,6 +6,9 @@
 
 // Shared AMDGPU subgroup cross-lane packet emission helpers.
 
+#include "loom/codegen/low/function.h"
+#include "loom/ops/builder.h"
+#include "loom/ops/low/ops.h"
 #include "loom/target/arch/amdgpu/lower/constants.h"
 #include "loom/target/arch/amdgpu/lower/emit.h"
 #include "loom/target/arch/amdgpu/lower/subgroup.h"
@@ -180,17 +183,62 @@ iree_status_t loom_amdgpu_emit_permlanex16_selectors(
       .high = LOOM_VALUE_ID_INVALID,
   };
   // Both selector words are SGPR operands: one VOP3 instruction cannot hold
-  // two different literals.
+  // two different literals. Hoist invariant identity selectors out of nested
+  // blocks/loops into the function entry block so loop bodies do not
+  // re-materialize them on every iteration and low-cse merges repeats.
   loom_type_t selector_type = loom_type_none();
   IREE_RETURN_IF_ERROR(loom_amdgpu_make_sgpr_type(context, &selector_type));
-  IREE_RETURN_IF_ERROR(loom_amdgpu_emit_const_u32(
+
+  loom_builder_t* builder = loom_low_lower_context_builder(context);
+  loom_op_t* low_function = loom_low_lower_context_low_function(context);
+  loom_region_t* body =
+      low_function != NULL ? loom_low_function_body(low_function) : NULL;
+  loom_block_t* entry_block =
+      body != NULL && body->block_count > 0 ? loom_region_entry_block(body)
+                                            : NULL;
+  const bool hoist_to_entry =
+      entry_block != NULL && builder != NULL && builder->ip.block != entry_block;
+  const loom_builder_ip_t saved_ip =
+      hoist_to_entry ? loom_builder_save(builder) : (loom_builder_ip_t){0};
+  if (hoist_to_entry) {
+    const loom_op_t* insert_before = NULL;
+    for (const loom_op_t* parent = builder->ip.parent_op;
+         parent != NULL && parent != low_function;
+         parent = (parent->parent_block != NULL &&
+                   parent->parent_block->parent_region != NULL)
+                      ? parent->parent_block->parent_region->parent_op
+                      : NULL) {
+      if (parent->parent_block == entry_block) {
+        insert_before = parent;
+        break;
+      }
+    }
+    if (insert_before == NULL && entry_block->last_op != NULL &&
+        iree_any_bit_set(entry_block->last_op->traits, LOOM_TRAIT_TERMINATOR)) {
+      insert_before = entry_block->last_op;
+    }
+    if (insert_before != NULL) {
+      loom_builder_set_before(builder, insert_before);
+    } else {
+      loom_builder_set_block(builder, entry_block);
+      builder->ip.parent_op = low_function;
+    }
+  }
+
+  iree_status_t status = loom_amdgpu_emit_const_u32(
       context, source_op, LOOM_AMDGPU_DESCRIPTOR_REF_S_MOV_B32,
       kLoomAmdgpuPermlanex16IdentitySelectors[0], selector_type,
-      &out_selectors->low));
-  return loom_amdgpu_emit_const_u32(context, source_op,
-                                    LOOM_AMDGPU_DESCRIPTOR_REF_S_MOV_B32,
-                                    kLoomAmdgpuPermlanex16IdentitySelectors[1],
-                                    selector_type, &out_selectors->high);
+      &out_selectors->low);
+  if (iree_status_is_ok(status)) {
+    status = loom_amdgpu_emit_const_u32(
+        context, source_op, LOOM_AMDGPU_DESCRIPTOR_REF_S_MOV_B32,
+        kLoomAmdgpuPermlanex16IdentitySelectors[1], selector_type,
+        &out_selectors->high);
+  }
+  if (hoist_to_entry) {
+    loom_builder_restore(builder, saved_ip);
+  }
+  return status;
 }
 
 iree_status_t loom_amdgpu_emit_permlanex16_register(
