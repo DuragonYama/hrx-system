@@ -272,6 +272,8 @@ typedef struct iree_hal_amd_gpu_file_window_t {
   iree_atomic_int32_t pending;
   // Completion result published by this window's ready bit.
   iree_status_t status;
+  // Retired native frontier published by this window's copy callback.
+  iree_async_single_frontier_t frontier;
   // Error-only native handoff is initialized on the first failure notification.
   bool failure_initialized;
 } iree_hal_amd_gpu_file_window_t;
@@ -314,6 +316,8 @@ struct iree_hal_amd_gpu_file_pipeline_t {
     bool pending;
     // Native callback result, published by the metadata-ready bit.
     iree_status_t status;
+    // Retired native frontier published by the metadata download callback.
+    iree_async_single_frontier_t frontier;
   } metadata;
   // Independent placed windows, followed by their variable-capacity pieces.
   iree_hal_amd_gpu_file_window_t windows[];
@@ -387,13 +391,25 @@ static void iree_hal_amd_gpu_file_window_failed(void* user_data,
   }
 }
 
+static void iree_hal_amd_gpu_file_transfer_advance_frontier(
+    iree_async_single_frontier_t* target,
+    const iree_async_single_frontier_t* source) {
+  if (!source->entry_count) {
+    return;
+  }
+  if (!target->entry_count ||
+      (target->entries[0].axis == source->entries[0].axis &&
+       source->entries[0].epoch > target->entries[0].epoch)) {
+    *target = *source;
+  }
+}
+
 static void iree_hal_amd_gpu_file_window_copied(
     void* user_data, iree_status_t status,
     const iree_async_single_frontier_t* frontier, bool retired) {
   iree_hal_amd_gpu_file_window_t* window = user_data;
-  if (retired && frontier &&
-      window->phase == IREE_HAL_AMD_GPU_FILE_WINDOW_FINAL_COPY) {
-    window->pipeline->operation->frontier = *frontier;
+  if (retired && frontier && frontier->entry_count) {
+    window->frontier = *frontier;
   }
   if (iree_status_is_ok(status)) {
     iree_hal_amd_gpu_file_window_complete(window, status);
@@ -585,6 +601,7 @@ static void iree_hal_amd_gpu_file_window_copy(
     window->phase = IREE_HAL_AMD_GPU_FILE_WINDOW_FINAL_COPY;
   }
   window->failure_initialized = false;
+  window->frontier.entry_count = 0;
   iree_status_t status =
       executor->submit(executor->queue, count, copies,
                        has_before || before_effects.bits ? before : NULL, after,
@@ -729,6 +746,9 @@ static void iree_hal_amd_gpu_file_metadata_complete(
     iree_status_free(status);
     return;
   }
+  if (frontier && frontier->entry_count) {
+    pipeline->metadata.frontier = *frontier;
+  }
   pipeline->metadata.status = status;
   iree_hal_amd_gpu_file_pipeline_notify(pipeline,
                                         IREE_HAL_AMD_GPU_FILE_METADATA_READY);
@@ -742,6 +762,7 @@ static void iree_hal_amd_gpu_file_metadata_acquire(
       (uint32_t)iree_min(pipeline->iterator.count - pipeline->iterator.index,
                          IREE_HAL_AMD_GPU_FILE_WINDOW_CAPACITY);
   pipeline->metadata.pending = true;
+  pipeline->metadata.frontier.entry_count = 0;
   iree_hal_amd_gpu_buffer_reference_t reference = pipeline->metadata.reference;
   reference.offset +=
       pipeline->iterator.index * sizeof(iree_hal_file_transfer_record_t);
@@ -781,6 +802,9 @@ static void iree_hal_amd_gpu_file_pipeline_drain(
                              iree_memory_order_acquire);
     if (ready & IREE_HAL_AMD_GPU_FILE_METADATA_READY) {
       pipeline->metadata.pending = false;
+      iree_hal_amd_gpu_file_transfer_advance_frontier(
+          &operation->frontier, &pipeline->metadata.frontier);
+      pipeline->metadata.frontier.entry_count = 0;
       if (!iree_status_is_ok(pipeline->metadata.status)) {
         iree_hal_amd_gpu_file_pipeline_fail(pipeline,
                                             pipeline->metadata.status);
@@ -799,6 +823,9 @@ static void iree_hal_amd_gpu_file_pipeline_drain(
       // Other ready windows may still need a native copy or file I/O.
       pipeline->active &= ~bit;
       iree_hal_amd_gpu_file_window_t* window = &pipeline->windows[index];
+      iree_hal_amd_gpu_file_transfer_advance_frontier(&operation->frontier,
+                                                      &window->frontier);
+      window->frontier.entry_count = 0;
       if (window->phase == IREE_HAL_AMD_GPU_FILE_WINDOW_RESERVED ||
           window->phase == IREE_HAL_AMD_GPU_FILE_WINDOW_BEFORE) {
         pipeline->admission_pending = false;

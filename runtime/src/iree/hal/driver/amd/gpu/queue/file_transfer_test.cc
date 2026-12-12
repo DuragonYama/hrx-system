@@ -711,4 +711,66 @@ TEST_F(FileTransferTest, OversizedIndirectCountFailsBeforeAcquiringRecords) {
   IndirectCountWithoutRecords(2);
 }
 
+TEST_F(FileTransferTest, EmptyBarriersSkipTerminalSubmitAndPreserveFrontier) {
+  Device device;
+  iree_hal_queue_family_t family = {.device = device.get()};
+  NativeQueue queue;
+  queue.queue_family = &family;
+  queue.completion = completion_;
+  iree_hal_amd_gpu_context_t context = {};
+  const iree_hal_amd_gpu_file_executor_t executor = {
+      .queue = &queue,
+      .context = &context,
+      .captures = &captures_,
+      .begin = NativeQueue::Begin,
+      .end = NativeQueue::End,
+      .waits = &waits_,
+      .publication_mode = AMDF_QUEUE_PUBLICATION_MODE_USER,
+      .transfer_site = IREE_HAL_MEMORY_SITE_QUEUE,
+      .barrier_size = sizeof(uint64_t),
+      .submit = NativeQueue::Submit,
+  };
+  auto buffer = iree::hal::testing::MakeMappedTransferBuffer();
+  QualifyBuffer(buffer.get());
+  const iree_hal_file_binding_t file_binding = {file_, 0, contents_.size()};
+  const iree_hal_buffer_binding_t buffer_binding = {
+      buffer.get(),
+      0,
+      contents_.size(),
+  };
+  const iree_hal_file_transfer_t transfer = {
+      .file_offset = 5,
+      .buffer_offset = 5,
+      .row_length = 50,
+      .row_count = 1,
+      .slice_count = 1,
+  };
+  const iree_hal_file_transfer_list_t list = {.host = {1, &transfer}};
+  const uint64_t before = 17;
+  const uint64_t empty_after = 0;
+  uint64_t value = 1;
+  IREE_ASSERT_OK(iree_hal_amd_gpu_file_transfer_submit_batch(
+      &executor, {}, {1, &completion_, &value}, IREE_HAL_MEMORY_ACCESS_READ,
+      {1, &file_binding}, {1, &buffer_binding}, &list, &before, &empty_after));
+  uint64_t completed_value = 0;
+  IREE_ASSERT_OK(iree_hal_semaphore_query(completion_, &completed_value));
+  EXPECT_EQ(completed_value, 1u);
+  // USER mode does not piggyback after-barriers on the copy, and with an empty
+  // terminal barrier no second native submission is issued, yet the retired
+  // copy frontier must still propagate to the signaled semaphore.
+  EXPECT_EQ(queue.submissions, 1u);
+  iree_async_single_frontier_t frontier = {};
+  EXPECT_EQ(iree_async_semaphore_query_frontier(
+                reinterpret_cast<iree_async_semaphore_t*>(completion_), 1,
+                iree_async_single_frontier_as_frontier(&frontier)),
+            1u);
+  EXPECT_EQ(frontier.entries[0].axis, 7u);
+  EXPECT_EQ(frontier.entries[0].epoch, 1u);
+  for (size_t i = 5; i < 55; ++i) {
+    EXPECT_EQ(buffer->device_contents[i], contents_[i]);
+  }
+  EXPECT_EQ(queue.host_owners, 0);
+  iree_hal_device_release(device.get());
+}
+
 }  // namespace
