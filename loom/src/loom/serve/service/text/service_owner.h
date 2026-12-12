@@ -160,7 +160,15 @@ struct loom_serve_text_service_t {
   struct {
     iree_host_size_t tail;
     iree_host_size_t minimum;
+    iree_host_size_t system_enabled;
+    iree_host_size_t system_minimum;
   } prefix_pause;
+  // Multi-row prefix capture progress for the currently retiring epoch.
+  struct {
+    iree_host_size_t cursor;
+    uint8_t phase;
+    bool captured;
+  } epoch_prefix;
   // Shared CPU encoding scratch, copied into consumer-owned staged output.
   iree_string_builder_t scratch;
   // Shared validated tool records used after complete source parsing.

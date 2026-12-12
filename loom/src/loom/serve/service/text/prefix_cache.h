@@ -49,6 +49,9 @@ typedef struct loom_serve_text_prefix_entry_t {
   // Captured at a prompt-end pause rather than a chunk boundary. A later
   // prompt-end capture extending this history may take over its record.
   bool tail;
+  // Captured at a shared boundary (e.g. system prompt). Eviction prefers
+  // reclaiming chunk entries first, then tail entries, before shared entries.
+  bool shared;
 } loom_serve_text_prefix_entry_t;
 
 typedef struct loom_serve_text_prefix_cache_t {
@@ -130,22 +133,34 @@ void loom_serve_text_prefix_request_initialize(
 // checkpoint to remain. A sole restored root is preserved while its late
 // branch may replace the oldest unrelated endpoint. Protected, subsequently
 // shared, evicted, and reincarnated entries are never replaced based on token
-// count alone. The whole-request media key prevents a partial frontier from
-// aliasing differently placed media. The row has completed accepted work; its
-// active completion reservation survives capture. Capacity denial is ordinary:
-// a zero frontier means no submitted pin. Any frontier must retire before
-// lookup, eviction or further model mutation. Failure leaves accepted native
-// ownership with the outer model.
+// count alone. Media spans are scoped to consumed tokens. The row has
+// completed accepted work; its active completion reservation survives capture.
+// Capacity denial is ordinary: a zero frontier means no submitted pin. Any
+// frontier must retire before lookup, eviction or further model mutation.
+// Failure leaves accepted native ownership with the outer model.
+typedef enum loom_serve_text_prefix_capture_kind_e {
+  // Natural chunk-boundary frontier obeying capture_start and extension_start.
+  LOOM_SERVE_TEXT_PREFIX_CAPTURE_CHUNK = 0,
+  // Shared prompt boundary (e.g. system prompt) kept independent of per-turn
+  // tail replacement so new conversations reuse it on turn 1.
+  LOOM_SERVE_TEXT_PREFIX_CAPTURE_SHARED = 1,
+  // Prompt-end frontier expected to be extended by the same conversation's
+  // next turn; may replace an unborrowed tail ancestor in place.
+  LOOM_SERVE_TEXT_PREFIX_CAPTURE_TAIL = 2,
+} loom_serve_text_prefix_capture_kind_t;
 // A tail capture records a prompt-end frontier that a client's next turn is
 // expected to extend. It ignores capture_start and extension_start: unless an
 // equal frontier is retained, it replaces an unborrowed tail ancestor of the
 // same history, else a free record, else the oldest unprotected entry.
+// A shared capture ignores extension_start and allocates its own non-tail
+// record so subsequent conversation tails do not overwrite it.
 iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
     loom_serve_text_row_t* row, iree_host_size_t count, const int32_t* tokens,
     const loom_serve_text_media_span_t* media_spans,
     iree_host_size_t media_span_count, iree_host_size_t capture_start,
-    iree_host_size_t extension_start, bool tail,
+    iree_host_size_t extension_start,
+    loom_serve_text_prefix_capture_kind_t capture_kind,
     loom_serve_text_prefix_request_t* request,
     const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
     loom_runtime_execution_frontier_t* out_frontier);

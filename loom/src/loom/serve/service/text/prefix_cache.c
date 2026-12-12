@@ -209,17 +209,34 @@ void loom_serve_text_prefix_cache_select_reclaimable(
   }
 }
 
+// Eviction priority tier: reclaim routine chunk frontiers (0) before active
+// conversation tails (1), and preserve shared system-prompt frontiers (2)
+// longest. Within a tier, evict the least-recently-used entry.
+static uint8_t loom_serve_text_prefix_cache_tier(
+    const loom_serve_text_prefix_entry_t* entry) {
+  if (entry->shared) {
+    return 2;
+  }
+  return entry->tail ? 1 : 0;
+}
+
 static loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_oldest(
     loom_serve_text_prefix_cache_t* cache,
     const loom_serve_text_prefix_entry_t* protected_entry,
     const loom_serve_text_prefix_entry_t* preserved_entry) {
   loom_serve_text_prefix_entry_t* oldest = NULL;
+  uint8_t oldest_tier = 3;
   for (iree_host_size_t i = 0; i < cache->capacity; ++i) {
     loom_serve_text_prefix_entry_t* entry = &cache->entries[i];
-    if (entry != preserved_entry &&
-        loom_serve_text_prefix_cache_eligible(entry, protected_entry) &&
-        (!oldest || entry->serial < oldest->serial)) {
+    if (entry == preserved_entry ||
+        !loom_serve_text_prefix_cache_eligible(entry, protected_entry)) {
+      continue;
+    }
+    const uint8_t tier = loom_serve_text_prefix_cache_tier(entry);
+    if (!oldest || tier < oldest_tier ||
+        (tier == oldest_tier && entry->serial < oldest->serial)) {
       oldest = entry;
+      oldest_tier = tier;
     }
   }
   return oldest;
@@ -242,13 +259,14 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_row_t* row, iree_host_size_t count, const int32_t* tokens,
     const loom_serve_text_media_span_t* media_spans,
     iree_host_size_t media_span_count, iree_host_size_t capture_start,
-    iree_host_size_t extension_start, bool tail,
+    iree_host_size_t extension_start,
+    loom_serve_text_prefix_capture_kind_t capture_kind,
     loom_serve_text_prefix_request_t* request,
     const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
     loom_runtime_execution_frontier_t* out_frontier) {
   *out_evicted = false;
   *out_frontier = (loom_runtime_execution_frontier_t){0};
-  if (!tail) {
+  if (capture_kind == LOOM_SERVE_TEXT_PREFIX_CAPTURE_CHUNK) {
     if (count < capture_start) {
       return iree_ok_status();
     }
@@ -263,13 +281,31 @@ iree_status_t loom_serve_text_prefix_cache_submit(
   loom_serve_text_prefix_entry_t* ancestor = loom_serve_text_prefix_cache_find(
       cache, chat, count + 1, tokens, media_spans, media_span_count);
   loom_serve_text_prefix_entry_t* entry = NULL;
-  if (tail) {
+  if (capture_kind == LOOM_SERVE_TEXT_PREFIX_CAPTURE_TAIL) {
     if (ancestor && ancestor->count == count) {
       return iree_ok_status();
     }
     // The previous turn's prompt-end frontier is covered by this one; reusing
     // its record keeps one growing conversation from filling the table.
     if (ancestor && ancestor->tail &&
+        loom_serve_text_prefix_cache_eligible(ancestor, protected_entry)) {
+      entry = ancestor;
+    }
+    for (iree_host_size_t i = 0; i < cache->capacity && !entry; ++i) {
+      if (!cache->entries[i].state) {
+        entry = &cache->entries[i];
+      }
+    }
+    if (!entry) {
+      entry = loom_serve_text_prefix_cache_oldest(cache, protected_entry, NULL);
+    }
+  } else if (capture_kind == LOOM_SERVE_TEXT_PREFIX_CAPTURE_SHARED) {
+    if (ancestor && ancestor->count == count) {
+      return iree_ok_status();
+    }
+    // A shared boundary supersedes any intermediate chunk-boundary ancestor of
+    // the same prefix; reclaiming its record in place avoids wasting a slot.
+    if (ancestor && !ancestor->tail && !ancestor->shared &&
         loom_serve_text_prefix_cache_eligible(ancestor, protected_entry)) {
       entry = ancestor;
     }
@@ -359,7 +395,8 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     entry->count = count;
     entry->media_spans = prefix_media_spans;
     entry->media_span_count = prefix_media_span_count;
-    entry->tail = tail;
+    entry->tail = (capture_kind == LOOM_SERVE_TEXT_PREFIX_CAPTURE_TAIL);
+    entry->shared = (capture_kind == LOOM_SERVE_TEXT_PREFIX_CAPTURE_SHARED);
     entry->serial = entry->incarnation;
     ++cache->count;
     if (request) {

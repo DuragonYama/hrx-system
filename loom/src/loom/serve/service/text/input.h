@@ -46,6 +46,8 @@ typedef struct loom_serve_text_input_t {
   iree_host_size_t retained_count;
   // Output budget for this exact history, shared by reservation and decoding.
   iree_host_size_t max_tokens;
+  // Verified token boundary ending any leading system/developer prefix, or 0.
+  iree_host_size_t system_prefix_tokens;
 } loom_serve_text_input_t;
 
 // Releases compact tokens, media spans and the host history reference; accepts

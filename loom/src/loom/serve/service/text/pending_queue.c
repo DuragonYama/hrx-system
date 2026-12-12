@@ -233,6 +233,8 @@ iree_status_t loom_serve_text_pending_queue_admit(
   pending->input.token_storage = NULL;
   session->request.input.media_spans = pending->input.media_spans;
   session->request.input.media_span_count = pending->input.media_span_count;
+  session->request.input.system_prefix_tokens =
+      pending->input.system_prefix_tokens;
   pending->input.media_spans = NULL;
   pending->input.media_span_count = 0;
   loom_serve_text_input_deinitialize(&pending->input, queue->host_allocator);

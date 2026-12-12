@@ -108,6 +108,8 @@ typedef struct loom_serve_text_session_t {
       iree_host_size_t origin;
       // Appended input tokens already consumed by prefill.
       iree_host_size_t offset;
+      // Verified token boundary ending any leading system/developer prefix, or 0.
+      iree_host_size_t system_prefix_tokens;
     } input;
     // Unowned cache provenance used only at serialized capture boundaries.
     loom_serve_text_prefix_request_t prefix;
