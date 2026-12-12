@@ -185,9 +185,29 @@ static void iree_hal_amd_gpu_file_transfer_retire(void* user_data,
   executor->end(executor->queue);
 }
 
+// Returns true when a prepared native barrier carries no work. An empty
+// barrier is all-zero bytes in every executor representation, so the terminal
+// zero-count submission would only wait on a boundary that has nothing to
+// publish and can be retired directly instead.
+static bool iree_hal_amd_gpu_file_barrier_is_empty(const void* barrier,
+                                                   iree_host_size_t size) {
+  const uint8_t* bytes = barrier;
+  for (iree_host_size_t i = 0; i < size; ++i) {
+    if (bytes[i]) return false;
+  }
+  return true;
+}
+
 static void iree_hal_amd_gpu_file_transfer_complete(
     iree_hal_amd_gpu_file_transfer_t* operation, iree_status_t status) {
-  if (iree_status_is_ok(status) && operation->after) {
+  const iree_host_size_t barrier_size = operation->executor->barrier_size;
+  const bool has_before =
+      operation->before &&
+      !iree_hal_amd_gpu_file_barrier_is_empty(operation->before, barrier_size);
+  const bool has_after =
+      operation->after &&
+      !iree_hal_amd_gpu_file_barrier_is_empty(operation->after, barrier_size);
+  if (iree_status_is_ok(status) && (has_before || has_after)) {
     iree_hal_amd_gpu_file_transfer_submit_native(
         operation, 0, NULL, operation->after,
         iree_hal_amd_gpu_file_transfer_retire);
