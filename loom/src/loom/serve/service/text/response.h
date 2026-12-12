@@ -14,6 +14,8 @@
 extern "C" {
 #endif
 
+typedef struct loom_serve_text_tool_stream_t loom_serve_text_tool_stream_t;
+
 // Completed model work and host-observed request intervals. Durations exclude
 // transport publication and are copied through every service consumer. Partial
 // response publications contain the completed work observed so far; the final
@@ -60,6 +62,9 @@ typedef struct loom_serve_text_response_t {
   } usage;
   // Completed work and request-observed model intervals.
   loom_serve_text_timings_t timings;
+  // Optional borrowed incremental tool-call stream for the final completion
+  // event so already-streamed calls emit only their remaining arguments.
+  const loom_serve_text_tool_stream_t* tool_stream;
 } loom_serve_text_response_t;
 
 // Appends the shared identity prefix of one JSON response object.
