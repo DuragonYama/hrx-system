@@ -152,6 +152,7 @@ static iree_status_t loom_serve_text_submit_checkpoint(
   }
   if (service->control.request.action ==
       LOOM_SERVE_TEXT_CHECKPOINT_ACTION_SUSPEND) {
+    loom_serve_text_media_projector_clear_cache(service->projector);
     loom_serve_text_observe(service, "checkpoint_suspend");
   }
   return loom_serve_text_await_work(service, TEXT_WORK_CHECKPOINT);
@@ -729,7 +730,15 @@ static iree_status_t loom_serve_text_submit_epoch(
       service, &continuation, encodes ? &capture : NULL, &residency_admission);
   IREE_RETURN_AND_END_ZONE_IF_ERROR(z0, status);
   if (residency_admission != LOOM_RUNTIME_RESIDENCY_ADMISSION_ACQUIRED) {
+    const bool cleared_media =
+        loom_serve_text_media_projector_clear_cache(service->projector);
     service->cursor = cursor;
+    if (cleared_media) {
+      service->epoch.count = 0;
+      *out_progress = true;
+      IREE_TRACE_ZONE_END(z0);
+      return iree_ok_status();
+    }
     const iree_time_t now = iree_time_now();
     if (!service->pool.wait.count) {
       service->pool.wait.since = now;
@@ -917,18 +926,47 @@ static void loom_serve_text_complete_output(
   service->epoch.count = 0;
 }
 
+// Small non-completing decode outputs are cheaper to decode inline on the owner
+// thread than to bounce through the CPU task queue and a second scheduler turn.
+enum {
+  LOOM_SERVE_TEXT_INLINE_OUTPUT_TOKEN_LIMIT = 64,
+};
+
 // Output processing borrows the VM only after any captured prefix has retired.
-static void loom_serve_text_begin_output(loom_serve_text_service_t* service) {
+static iree_status_t loom_serve_text_begin_output(
+    loom_serve_text_service_t* service) {
   bool has_output = service->capture != NULL;
+  bool can_inline = service->capture == NULL;
+  iree_host_size_t total_tokens = 0;
   for (iree_host_size_t i = 0; i < service->epoch.count; ++i) {
-    has_output |= service->epoch.results[i].output_count != 0;
+    const iree_host_size_t count = service->epoch.results[i].output_count;
+    if (!count) {
+      continue;
+    }
+    has_output = true;
+    total_tokens += count;
+    const loom_serve_text_session_t* session =
+        service->sessions[service->epoch.spans[i].row_index];
+    if (service->epoch.prefill[i] ||
+        session->mode != LOOM_SERVE_TEXT_MODE_GENERATE ||
+        loom_serve_text_row_is_eos(session->row) ||
+        session->request.output_count + count >=
+            session->request.chat.max_tokens) {
+      can_inline = false;
+    }
   }
-  if (has_output) {
-    loom_serve_text_schedule_cpu(service, TEXT_CPU_WORK_OUTPUT,
-                                 loom_serve_text_process_output);
-  } else {
+  if (!has_output) {
     service->epoch.count = 0;
+    return iree_ok_status();
   }
+  if (can_inline && total_tokens <= LOOM_SERVE_TEXT_INLINE_OUTPUT_TOKEN_LIMIT) {
+    IREE_RETURN_IF_ERROR(loom_serve_text_process_output(service));
+    loom_serve_text_complete_output(service);
+    return iree_ok_status();
+  }
+  loom_serve_text_schedule_cpu(service, TEXT_CPU_WORK_OUTPUT,
+                               loom_serve_text_process_output);
+  return iree_ok_status();
 }
 
 // Captures explicit paused frontiers (system boundary or prompt-end tail) for
@@ -1067,7 +1105,8 @@ static iree_status_t loom_serve_text_complete_epoch(
   IREE_RETURN_AND_END_ZONE_IF_ERROR(z0,
                                     loom_serve_text_capture_prefix(service));
   if (service->completion.work == TEXT_WORK_NONE) {
-    loom_serve_text_begin_output(service);
+    IREE_RETURN_AND_END_ZONE_IF_ERROR(z0,
+                                      loom_serve_text_begin_output(service));
   }
   IREE_TRACE_ZONE_END(z0);
   return iree_ok_status();
@@ -1149,6 +1188,7 @@ static void loom_serve_text_stop(loom_serve_text_service_t* service,
   loom_serve_text_session_cache_reset(&service->cache, &service->telemetry,
                                       terminal_code);
   loom_serve_text_prefix_cache_reset(&service->prefixes, terminal_code);
+  loom_serve_text_media_projector_clear_cache(service->projector);
   service->pool.trim.pending = false;
   loom_serve_text_observe(
       service, terminal_code == IREE_STATUS_OK ? "stopped" : "failed");
@@ -1550,7 +1590,7 @@ static iree_status_t loom_serve_text_advance_work(
           status = loom_serve_text_capture_prefix(service);
           if (iree_status_is_ok(status) &&
               service->completion.work == TEXT_WORK_NONE) {
-            loom_serve_text_begin_output(service);
+            status = loom_serve_text_begin_output(service);
           }
         }
         break;
