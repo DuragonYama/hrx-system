@@ -79,6 +79,12 @@ struct iree_hal_amd_gpu_code_queue_t {
   iree_atomic_int64_t closing_failure;
   // Failed publication's existing target, retained through native stop.
   iree_hal_amd_fabric_memory_t unretired;
+  // Native point of a KERNEL publication that timed out and has not been seen
+  // retired. The single command slot may not be rewritten before it retires.
+  uint64_t outstanding;
+  // True when a USER publication timed out and its completion signal has not
+  // yet retired; the next publisher joins it before rewriting control memory.
+  bool user_outstanding;
 };
 
 iree_status_t iree_hal_amd_gpu_code_queue_allocate(
@@ -283,31 +289,45 @@ static amdf_status_t iree_hal_amd_gpu_code_queue_submit_user(
   return AMDF_STATUS_OK;
 }
 
+// Waits for the publication |submission|, the native point the caller's own
+// submit returned (for KERNEL) or the USER completion signal.
+//
+// A deadline is this publication's result, not the queue's. It is kept out of
+// |failure| (which means the publisher is closed for good) and it does not fail
+// the context: the point moves to |outstanding| / |user_outstanding| so the
+// next publication retires it before rewriting the single command slot.
 static iree_status_t iree_hal_amd_gpu_code_queue_wait(
-    iree_hal_amd_gpu_code_queue_t* queue, iree_timeout_t timeout) {
+    iree_hal_amd_gpu_code_queue_t* queue, iree_timeout_t timeout,
+    uint64_t submission) {
   const amdf_native_event_t notification =
       iree_hal_amd_fabric_event_native_handle(&queue->kernel_event);
-  if (queue->kernel && amdf_status_is_ok(queue->failure)) {
-    const uint64_t last_submission = (uint64_t)iree_atomic_load(
-        &queue->kernel->last_submission, iree_memory_order_acquire);
-    queue->failure = queue->context->api->kernel_queue_request_notification(
-        queue->kernel->queue, last_submission, &notification);
+  // A rejected submission or an earlier native failure is this publication's
+  // result; the wait must not report success for work that never started.
+  amdf_status_t wait_status = queue->failure;
+  if (queue->kernel && amdf_status_is_ok(wait_status)) {
+    wait_status = queue->context->api->kernel_queue_request_notification(
+        queue->kernel->queue, submission, &notification);
+    if (!amdf_status_is_ok(wait_status)) {
+      queue->failure = wait_status;
+    }
   }
-  while (amdf_status_is_ok(queue->failure)) {
-    queue->failure = (amdf_status_t)iree_atomic_load(&queue->closing_failure,
-                                                     iree_memory_order_acquire);
-    if (!amdf_status_is_ok(queue->failure)) {
+  while (amdf_status_is_ok(wait_status)) {
+    wait_status = (amdf_status_t)iree_atomic_load(&queue->closing_failure,
+                                                  iree_memory_order_acquire);
+    if (!amdf_status_is_ok(wait_status)) {
+      queue->failure = wait_status;
       break;
     }
     if (queue->kernel) {
       uint64_t retired = 0;
       bool retired_available = false;
-      queue->failure = iree_hal_amd_gpu_pm4_kmq_storage_refresh(
+      wait_status = iree_hal_amd_gpu_pm4_kmq_storage_refresh(
           queue->kernel, &retired, &retired_available);
-      const uint64_t last_submission = (uint64_t)iree_atomic_load(
-          &queue->kernel->last_submission, iree_memory_order_acquire);
-      if (!amdf_status_is_ok(queue->failure) ||
-          (retired_available && retired >= last_submission)) {
+      if (!amdf_status_is_ok(wait_status)) {
+        queue->failure = wait_status;
+        break;
+      }
+      if (retired_available && retired >= submission) {
         break;
       }
     } else {
@@ -323,7 +343,7 @@ static iree_status_t iree_hal_amd_gpu_code_queue_wait(
       }
     }
     if (iree_timeout_as_duration_ns(timeout) == 0) {
-      queue->failure = amdf_make_api_status(AMDF_STATUS_CODE_DEADLINE_EXCEEDED);
+      wait_status = amdf_make_api_status(AMDF_STATUS_CODE_DEADLINE_EXCEEDED);
       break;
     }
     const iree_timeout_t wait_timeout = iree_timeout_min(
@@ -332,26 +352,34 @@ static iree_status_t iree_hal_amd_gpu_code_queue_wait(
     if (queue->kernel) {
       // The private event is wakeable by close. Each expiry returns to the
       // authoritative native retirement query without resubmitting work.
-      iree_status_t wait_status =
+      iree_status_t event_status =
           iree_async_event_native_wait(&queue->kernel_event, wait_timeout);
-      if (iree_status_is_deadline_exceeded(wait_status)) {
-        iree_status_free(wait_status);
+      if (iree_status_is_deadline_exceeded(event_status)) {
+        iree_status_free(event_status);
         continue;
       }
-      if (!iree_status_is_ok(wait_status)) {
-        return wait_status;
+      if (!iree_status_is_ok(event_status)) {
+        return event_status;
       }
     } else {
-      queue->failure = queue->context->gpu->event_wait(
+      const amdf_status_t event_status = queue->context->gpu->event_wait(
           queue->event,
           iree_hal_amd_gpu_code_queue_timeout_nanoseconds(wait_timeout));
-      if (queue->failure ==
+      if (event_status !=
           amdf_make_api_status(AMDF_STATUS_CODE_DEADLINE_EXCEEDED)) {
-        queue->failure = AMDF_STATUS_OK;
+        wait_status = event_status;
+        if (!amdf_status_is_ok(event_status)) {
+          queue->failure = event_status;
+        }
       }
     }
   }
-  return IREE_HAL_AMD_STATUS_FROM_AMDF(queue->failure,
+  if (queue->kernel) {
+    queue->outstanding = amdf_status_is_ok(wait_status) ? 0 : submission;
+  } else {
+    queue->user_outstanding = !amdf_status_is_ok(wait_status);
+  }
+  return IREE_HAL_AMD_STATUS_FROM_AMDF(wait_status,
                                        "wait for compute code publication");
 }
 
@@ -359,7 +387,6 @@ iree_status_t iree_hal_amd_gpu_code_queue_publish(
     iree_hal_amd_gpu_code_queue_t* queue, iree_timeout_t timeout,
     iree_hal_amd_fabric_memory_t* memory, iree_const_byte_span_t contents) {
   IREE_TRACE_ZONE_BEGIN(z0);
-  iree_convert_timeout_to_absolute(&timeout);
   uint64_t address = 0;
   IREE_RETURN_AND_END_ZONE_IF_ERROR(
       z0, IREE_HAL_AMD_STATUS_FROM_AMDF(
@@ -367,6 +394,9 @@ iree_status_t iree_hal_amd_gpu_code_queue_publish(
                   memory->handle, 0, AMDF_MEMORY_ADDRESS_GPU, &address),
               "query code publication address"));
   iree_slim_mutex_lock(&queue->mutex);
+  // The budget starts when this publisher owns the queue: time spent waiting
+  // for a concurrent publisher above must not be charged to it.
+  iree_convert_timeout_to_absolute(&timeout);
   const amdf_status_t closing = (amdf_status_t)iree_atomic_load(
       &queue->closing_failure, iree_memory_order_acquire);
   if (!amdf_status_is_ok(closing) && amdf_status_is_ok(queue->failure)) {
@@ -374,8 +404,22 @@ iree_status_t iree_hal_amd_gpu_code_queue_publish(
   }
   iree_status_t status = IREE_HAL_AMD_STATUS_FROM_AMDF(
       queue->failure, "compute code publisher is closed");
+  // A publication that timed out left its work in flight in the single command
+  // slot. Retire it before rewriting that slot and release its retained target.
+  if (iree_status_is_ok(status) &&
+      ((queue->kernel && queue->outstanding) ||
+       (!queue->kernel && queue->user_outstanding))) {
+    status = iree_hal_amd_gpu_code_queue_wait(
+        queue, timeout, queue->kernel ? queue->outstanding : 0);
+    if (iree_status_is_ok(status)) {
+      iree_hal_amd_fabric_memory_deinitialize(
+          queue->context->api, queue->context->event_sink, &queue->unretired);
+    }
+  }
   bool accepted = false;
   bool final = false;
+  // Native point this publication issued, waited on by itself only.
+  uint64_t submission = 0;
   for (iree_host_size_t offset = 0; !final && iree_status_is_ok(status);) {
     const uint32_t count =
         (uint32_t)iree_min((contents.data_length - offset) / 4,
@@ -417,6 +461,10 @@ iree_status_t iree_hal_amd_gpu_code_queue_publish(
       if (amdf_status_is_ok(queue->failure)) {
         queue->failure =
             iree_hal_amd_gpu_pm4_kmq_storage_submit(queue->kernel, 0);
+        // The storage is this queue's alone and a submit only happens under its
+        // mutex, so the point just recorded is the one this publication issued.
+        submission = (uint64_t)iree_atomic_load(&queue->kernel->last_submission,
+                                                iree_memory_order_acquire);
       }
     } else {
       if (!queue->aql) {
@@ -430,7 +478,7 @@ iree_status_t iree_hal_amd_gpu_code_queue_publish(
           queue, (uint32_t)(words - begin));
     }
     accepted = amdf_status_is_ok(queue->failure);
-    status = iree_hal_amd_gpu_code_queue_wait(queue, timeout);
+    status = iree_hal_amd_gpu_code_queue_wait(queue, timeout, submission);
     if (iree_status_is_ok(status)) {
       accepted = false;
       offset += count * 4;
@@ -442,7 +490,8 @@ iree_status_t iree_hal_amd_gpu_code_queue_publish(
   }
   // An OS event failure has an IREE diagnostic, not a native status. Preserve
   // that original result while closing the native ownership domain as well.
-  if (!iree_status_is_ok(status) && amdf_status_is_ok(queue->failure)) {
+  if (!iree_status_is_ok(status) && amdf_status_is_ok(queue->failure) &&
+      !iree_status_is_deadline_exceeded(status)) {
     queue->failure = amdf_make_api_status(AMDF_STATUS_CODE_INTERNAL);
   }
   const amdf_status_t failure = queue->failure;

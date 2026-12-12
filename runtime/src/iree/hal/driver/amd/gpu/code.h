@@ -42,7 +42,8 @@ iree_status_t iree_hal_amd_gpu_code_allocate(
 // unretired failure transfers memory's existing handles into the code publisher
 // until proven native stop. Executable rollback cannot free that native
 // operand. Mapped code allocates no upload metadata. |timeout| is converted to
-// an absolute deadline before any host flush or native publication begins.
+// an absolute deadline once this publisher owns the publication queue, after
+// any wait for a concurrent publisher.
 iree_status_t iree_hal_amd_gpu_code_publish(
     iree_hal_amd_gpu_context_t* context, iree_hal_amd_gpu_code_queue_t* queue,
     iree_timeout_t timeout, iree_hal_amd_fabric_memory_t* memory,

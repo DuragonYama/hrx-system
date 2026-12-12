@@ -7,6 +7,8 @@
 #include "iree/hal/driver/amd/gpu/code.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <semaphore>
 #include <thread>
@@ -33,8 +35,9 @@ class CodeTest : public ::testing::Test {
     bool allocated = false;
     // Native host view remains owned until explicit destruction.
     bool mapped = false;
-    // Completed host flushes before native code publication.
-    uint32_t flush_count = 0;
+    // Completed host flushes before native code publication. Atomic: a second
+    // publisher flushes the same mapped code while the first owns the queue.
+    std::atomic<uint32_t> flush_count{0};
     // Calling thread that acquired this native backing.
     std::thread::id allocation_thread;
   };
@@ -65,6 +68,22 @@ class CodeTest : public ::testing::Test {
   static Memory& GetMemory(amdf_memory_t* memory) {
     return *reinterpret_cast<Memory*>(memory);
   }
+
+  static void RecordContextFailure(
+      void* user_data, amdf_status_t status, const char* operation,
+      const iree_hal_amd_gpu_execution_failure_observation_t*) {
+    auto* self = reinterpret_cast<CodeTest*>(user_data);
+    ++self->context_failures_;
+    self->last_context_failure_ = status;
+    self->last_context_operation_ = operation;
+  }
+
+  // What the device would have been told: a publication that is merely late
+  // must report nothing, a publication that fails must report once and name
+  // itself.
+  uint32_t context_failures_ = 0;
+  amdf_status_t last_context_failure_ = AMDF_STATUS_OK;
+  const char* last_context_operation_ = nullptr;
 
   void SetUp() override {
     api_.memory_scope_query_info = [](amdf_memory_scope_t*,
@@ -208,7 +227,11 @@ class CodeTest : public ::testing::Test {
                 ++self->cache_actions_;
                 EXPECT_EQ(self->copied_bytes_, self->expected_copy_length_);
                 if (self->resident_.host_access) {
-                  EXPECT_EQ(self->memories_[1].flush_count, 1u);
+                  size_t total_code_flushes = 0;
+                  for (size_t m = 1; m < self->memories_.size(); ++m) {
+                    total_code_flushes += self->memories_[m].flush_count.load();
+                  }
+                  EXPECT_GE(total_code_flushes, self->cache_actions_);
                 }
                 break;
               case 0x10:  // NOP aligns KERNEL commands.
@@ -220,6 +243,8 @@ class CodeTest : public ::testing::Test {
             i += count;
           }
           *point = ++self->submitted_;
+          self->last_submission_time_ = iree_time_now();
+          self->refreshes_at_submit_ = self->refreshes_;
           if (self->auto_retire_) {
             self->retired_ = *point;
           }
@@ -234,6 +259,19 @@ class CodeTest : public ::testing::Test {
     api_.kernel_queue_refresh_status = [](amdf_kernel_queue_t* queue,
                                           amdf_kernel_queue_status_t* info) {
       auto* self = reinterpret_cast<CodeTest*>(queue);
+      if (self->hold_first_refresh_ && self->refresh_count_++ == 0) {
+        self->first_refresh_held_.release();
+        self->first_refresh_release_.acquire();
+      }
+      ++self->refreshes_;
+      const bool retire_delayed =
+          self->retire_delay_ms_ && self->retired_ < self->submitted_ &&
+          iree_time_now() - self->last_submission_time_ >=
+              (iree_time_t)self->retire_delay_ms_ * 1000000;
+      if (retire_delayed || self->retire_on_refresh_) {
+        self->retire_on_refresh_ = false;
+        self->retired_ = self->submitted_;
+      }
       info->retired_submission = self->retired_;
       info->terminal_status = self->retirement_status_;
       return AMDF_STATUS_OK;
@@ -272,6 +310,8 @@ class CodeTest : public ::testing::Test {
         iree_hal_amd_fabric_event_native_handle(&context_.kernel_event);
     context_.event_sink = {[](void*, const iree_hal_device_event_t*) {},
                            nullptr};
+    context_.execution_failure.notify = RecordContextFailure;
+    context_.execution_failure.user_data = this;
     IREE_ASSERT_OK(
         iree_hal_amd_gpu_context_prepare_memory(&context_, UINT32_MAX));
     control_.scope = reinterpret_cast<amdf_memory_scope_t*>(this);
@@ -429,8 +469,8 @@ class CodeTest : public ::testing::Test {
   amdf_api_t api_ = {};
   // Native compute submission dependency.
   amdf_gpu_api_t gpu_ = {};
-  // Queue control, final code, and optional USER publisher control.
-  std::array<Memory, 3> memories_;
+  // Queue control, final code targets, and optional USER publisher control.
+  std::array<Memory, 5> memories_;
   // Number of native acquisition attempts, including rejected requests.
   uint32_t acquisitions_ = 0;
   // One-based acquisition to reject, or zero for success.
@@ -443,6 +483,12 @@ class CodeTest : public ::testing::Test {
   amdf_status_t retirement_status_ = AMDF_STATUS_OK;
   // Number of accepted native submissions.
   uint64_t submitted_ = 0;
+  // Native status refreshes observed during publication waits.
+  uint32_t refreshes_ = 0;
+  // Native refresh count at the most recent accepted submission.
+  uint32_t refreshes_at_submit_ = 0;
+  // Retires the accepted point on the next native status refresh.
+  bool retire_on_refresh_ = false;
   // Total bytes copied by the native command dependency.
   uint64_t copied_bytes_ = 0;
   // Required byte count before instruction-cache publication.
@@ -451,8 +497,17 @@ class CodeTest : public ::testing::Test {
   uint32_t cache_actions_ = 0;
   // Number of successful native access-cessation operations.
   uint32_t stops_ = 0;
-  // Explicit native retirement proof, independent of command-memory contents.
+  // Native retirement proof, independent of command-memory contents.
   uint64_t retired_ = 0;
+  // Native retirement becomes visible this long after acceptance, zero at once.
+  uint32_t retire_delay_ms_ = 0;
+  // Acceptance time of the latest native submission.
+  iree_time_t last_submission_time_ = 0;
+  // Blocks the first retirement query until released.
+  bool hold_first_refresh_ = false;
+  uint32_t refresh_count_ = 0;
+  std::counting_semaphore<> first_refresh_held_{0};
+  std::counting_semaphore<> first_refresh_release_{0};
   // False leaves accepted work pending until terminal closure.
   bool auto_retire_ = true;
   // Native notification enrollment has observed the accepted submission.
@@ -587,6 +642,9 @@ TEST_F(CodeTest, CheckedNativeFailureOverridesRetirementPosition) {
   EXPECT_EQ(retired_, submitted_);
   EXPECT_EQ(code_.handle, nullptr);
   EXPECT_TRUE(memories_[1].allocated);
+  EXPECT_EQ(context_failures_, 1u);
+  EXPECT_EQ(last_context_failure_, retirement_status_);
+  EXPECT_STREQ(last_context_operation_, "compute code publication");
   Stop();
 }
 
@@ -653,6 +711,102 @@ TEST_F(CodeTest, UserPublicationRechecksAfterNativeEventExpiry) {
   EXPECT_EQ(native_cache_.stops, 1u);
   EXPECT_EQ(iree_hal_amd_gpu_code_queue_free(cache), AMDF_STATUS_OK);
   EXPECT_FALSE(memories_[2].allocated);
+}
+
+TEST_F(CodeTest, QueuedPublisherDoesNotSpendItsBudgetOnTheWait) {
+  resident_.host_access = control_.host_access;
+  hold_first_refresh_ = true;
+  retire_delay_ms_ = 50;
+  auto_retire_ = false;
+  IREE_ASSERT_OK(Allocate());
+  ASSERT_EQ(upload_, nullptr);
+
+  std::thread first([&] { IREE_EXPECT_OK(Publish()); });
+  first_refresh_held_.acquire();
+  std::thread second([&] { IREE_EXPECT_OK(Publish(iree_make_timeout_ms(200))); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  first_refresh_release_.release();
+  first.join();
+  second.join();
+
+  EXPECT_EQ(submitted_, 2u);
+  EXPECT_EQ(retired_, 2u);
+  EXPECT_EQ(cache_actions_, 2u);
+}
+
+TEST_F(CodeTest, PublicationDeadlineLeavesThePublisherOpen) {
+  IREE_ASSERT_OK(Allocate());
+  auto_retire_ = false;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_DEADLINE_EXCEEDED,
+                        Publish(iree_immediate_timeout()));
+  EXPECT_EQ(submitted_, 1u);
+  EXPECT_EQ(retired_, 0u);
+  EXPECT_EQ(context_failures_, 0u);
+  EXPECT_EQ(last_context_operation_, nullptr);
+  retired_ = submitted_;
+  auto_retire_ = true;
+  IREE_ASSERT_OK(Allocate());
+  copied_bytes_ = 0;
+  IREE_ASSERT_OK(Publish());
+  EXPECT_EQ(submitted_, 2u);
+  Stop();
+}
+
+TEST_F(CodeTest, TimedOutPointRetiresBeforeTheNextPublicationReusesTheSlot) {
+  IREE_ASSERT_OK(Allocate());
+  auto_retire_ = false;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_DEADLINE_EXCEEDED,
+                        Publish(iree_immediate_timeout()));
+  ASSERT_EQ(submitted_, 1u);
+  const uint32_t refreshes_before = refreshes_;
+  retire_on_refresh_ = true;
+  auto_retire_ = true;
+  IREE_ASSERT_OK(Allocate());
+  copied_bytes_ = 0;
+  IREE_ASSERT_OK(Publish());
+  EXPECT_EQ(submitted_, 2u);
+  EXPECT_GT(refreshes_at_submit_, refreshes_before)
+      << "the second publication rewrote the slot before proving retirement";
+  Stop();
+}
+
+TEST_F(CodeTest, ConcurrentPublicationsThroughOneQueueAllComplete) {
+  constexpr size_t kPublishers = 4;
+  struct Target {
+    iree_hal_amd_fabric_memory_t code = {};
+    iree_hal_amd_gpu_code_upload_t* upload = nullptr;
+  };
+  resident_.host_access = control_.host_access;
+  std::array<Target, kPublishers> targets;
+  for (auto& target : targets) {
+    IREE_ASSERT_OK(Allocate());
+    target.code = code_;
+    target.upload = upload_;
+  }
+  std::array<std::thread, kPublishers> publishers;
+  for (size_t i = 0; i < kPublishers; ++i) {
+    publishers[i] = std::thread([&, i] {
+      iree_status_t status = iree_hal_amd_gpu_code_publish(
+          &context_, queue_, iree_infinite_timeout(), &targets[i].code,
+          &targets[i].upload);
+      if (!iree_status_is_ok(status)) {
+        ADD_FAILURE() << "publication " << i << ": "
+                      << iree_status_code_string(iree_status_code(status));
+        iree_status_ignore(status);
+      }
+    });
+  }
+  for (auto& publisher : publishers) {
+    publisher.join();
+  }
+  EXPECT_EQ(submitted_, static_cast<uint64_t>(kPublishers));
+  EXPECT_EQ(retired_, submitted_);
+  EXPECT_EQ(copied_bytes_, 0u);
+  Stop();
+  for (size_t i = 0; i + 1 < kPublishers; ++i) {
+    iree_hal_amd_fabric_memory_deinitialize(context_.api, context_.event_sink,
+                                            &targets[i].code);
+  }
 }
 
 }  // namespace

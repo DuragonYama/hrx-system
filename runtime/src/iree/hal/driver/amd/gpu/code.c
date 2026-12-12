@@ -77,7 +77,8 @@ iree_status_t iree_hal_amd_gpu_code_publish(
     iree_timeout_t timeout, iree_hal_amd_fabric_memory_t* memory,
     iree_hal_amd_gpu_code_upload_t** upload_ptr) {
   IREE_TRACE_ZONE_BEGIN(z0);
-  iree_convert_timeout_to_absolute(&timeout);
+  // The queue converts |timeout| once it owns the queue: time spent waiting for
+  // a concurrent publisher must not be charged to this publisher's budget.
   iree_hal_amd_gpu_code_upload_t* upload = *upload_ptr;
   *upload_ptr = NULL;
   iree_const_byte_span_t contents = iree_const_byte_span_empty();
