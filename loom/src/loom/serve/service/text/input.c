@@ -74,15 +74,43 @@ iree_status_t loom_serve_text_input_prepare(
   if (retained) {
     ((int32_t*)iree_vm_buffer_data(tokens))[0] = prefix.token;
   }
+  iree_host_size_t system_prefix_tokens = 0;
+  const iree_host_size_t prompt_size =
+      iree_string_builder_size(&chat->prompt);
+  if (!retained && chat->system_prefix_bytes > 0 &&
+      chat->system_prefix_bytes < prompt_size && chat->message_count <= 3) {
+    iree_vm_buffer_t* suffix_tokens = NULL;
+    iree_host_size_t suffix_count = 0;
+    loom_serve_text_media_span_t* suffix_spans = NULL;
+    iree_host_size_t suffix_span_count = 0;
+    iree_status_t suffix_status = loom_serve_text_chat_prepare_input(
+        chat, chat->system_prefix_bytes, LOOM_SERVE_TEXT_CHAT_INPUT_RENDERED,
+        LOOM_SERVE_TEXT_CHAT_BOUNDARY_FRESH, count, 0, host_allocator,
+        &suffix_tokens, &suffix_count, &suffix_spans, &suffix_span_count);
+    if (iree_status_is_ok(suffix_status) && suffix_count > 0 &&
+        suffix_count < count) {
+      const int32_t* full_ids = iree_vm_buffer_const_data(tokens);
+      const int32_t* suffix_ids = iree_vm_buffer_const_data(suffix_tokens);
+      if (memcmp(full_ids + (count - suffix_count), suffix_ids,
+                 suffix_count * sizeof(int32_t)) == 0) {
+        system_prefix_tokens = count - suffix_count;
+      }
+    } else {
+      iree_status_ignore(suffix_status);
+    }
+    iree_vm_buffer_release(suffix_tokens);
+    iree_allocator_free(host_allocator, suffix_spans);
+  }
   iree_vm_buffer_retain(history);
   loom_serve_text_input_deinitialize(input, host_allocator);
-  *input =
-      (loom_serve_text_input_t){.token_storage = tokens,
-                                .tokens = iree_vm_buffer_const_data(tokens),
-                                .count = count,
-                                .media_spans = media_spans,
-                                .media_span_count = media_span_count,
-                                .history = history,
-                                .retained_count = retained_count};
+  *input = (loom_serve_text_input_t){
+      .token_storage = tokens,
+      .tokens = iree_vm_buffer_const_data(tokens),
+      .count = count,
+      .media_spans = media_spans,
+      .media_span_count = media_span_count,
+      .history = history,
+      .retained_count = retained_count,
+      .system_prefix_tokens = system_prefix_tokens};
   return iree_ok_status();
 }

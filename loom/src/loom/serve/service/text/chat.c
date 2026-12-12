@@ -1183,6 +1183,8 @@ typedef struct loom_serve_text_chat_history_t {
   iree_string_builder_t calls;
   // Source-owned rendering state, with no native interpretation.
   int64_t state;
+  // True until the first non-system/non-developer message is rendered.
+  bool in_leading_system;
 } loom_serve_text_chat_history_t;
 
 static iree_status_t loom_serve_text_chat_history_tool(
@@ -1261,10 +1263,23 @@ static iree_status_t loom_serve_text_chat_history_message(
                                  (fields[3].value.data ? 2 : 0) |
                                  (fields[4].value.data ? 4 : 0),
                              (int64_t)content_count};
-  return loom_serve_text_chat_render_message(
+  ++history->chat->message_count;
+  const bool is_system =
+      iree_string_view_equal(fields[0].value, IREE_SV("system")) ||
+      iree_string_view_equal(fields[0].value, IREE_SV("developer"));
+  iree_status_t status = loom_serve_text_chat_render_message(
       history->chat->policy, IREE_ARRAYSIZE(inputs), inputs,
       IREE_ARRAYSIZE(scalars), scalars, first_image, history->chat,
       &history->state);
+  if (iree_status_is_ok(status)) {
+    if (history->in_leading_system && is_system) {
+      history->chat->system_prefix_bytes =
+          iree_string_builder_size(&history->chat->prompt);
+    } else {
+      history->in_leading_system = false;
+    }
+  }
+  return status;
 }
 
 static iree_status_t loom_serve_text_chat_tool_limit(
@@ -1367,11 +1382,18 @@ static iree_status_t loom_serve_text_chat_request_render(
       history->chat->host_allocator, &history->state);
   IREE_TRACE_ZONE_END(z_begin);
   IREE_RETURN_IF_ERROR(status);
+  if (iree_string_builder_size(&history->chat->prompt) >= 32) {
+    history->chat->system_prefix_bytes =
+        iree_string_builder_size(&history->chat->prompt);
+  }
   IREE_TRACE_ZONE_BEGIN_NAMED(z_messages, "loom_serve_text_chat_messages");
   status = iree_json_enumerate_array_typed(
       fields[1].value, loom_serve_text_chat_history_message, history);
   IREE_TRACE_ZONE_END(z_messages);
   IREE_RETURN_IF_ERROR(status);
+  if (history->in_leading_system) {
+    history->chat->system_prefix_bytes = 0;
+  }
   IREE_TRACE_ZONE_BEGIN_NAMED(z_end, "loom_serve_text_chat_end");
   status = loom_serve_text_chat_render(
       history->chat->policy, history->chat->policy->chat_end, 0, NULL, 1,
@@ -1433,7 +1455,8 @@ iree_status_t loom_serve_text_chat_initialize(
   iree_string_builder_initialize(host_allocator, &out_chat->output.content);
   iree_string_builder_initialize(host_allocator, &out_chat->output.reasoning);
   loom_serve_text_chat_history_t history = {.model_name = model_name,
-                                            .chat = out_chat};
+                                            .chat = out_chat,
+                                            .in_leading_system = true};
   iree_string_builder_initialize(host_allocator, &history.video.timestamps);
   iree_string_builder_initialize(host_allocator, &history.scratch);
   iree_string_builder_initialize(host_allocator, &history.content_records);

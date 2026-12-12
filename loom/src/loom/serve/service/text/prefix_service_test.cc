@@ -312,4 +312,123 @@ TEST_F(PrefixServiceTest, ShortPromptsDoNotPause) {
   EXPECT_EQ(ReplayedAgentTurns()[1], 8u);
 }
 
+class ScopedSystemPrefixPause {
+ public:
+  ScopedSystemPrefixPause(const char* tail, const char* minimum,
+                          const char* sys_enabled, const char* sys_min) {
+    setenv("LOOM_SERVE_PREFIX_TAIL", tail, 1);
+    setenv("LOOM_SERVE_PREFIX_TAIL_MIN", minimum, 1);
+    setenv("LOOM_SERVE_PREFIX_SYSTEM", sys_enabled, 1);
+    setenv("LOOM_SERVE_PREFIX_SYSTEM_MIN", sys_min, 1);
+  }
+  ~ScopedSystemPrefixPause() {
+    unsetenv("LOOM_SERVE_PREFIX_TAIL");
+    unsetenv("LOOM_SERVE_PREFIX_TAIL_MIN");
+    unsetenv("LOOM_SERVE_PREFIX_SYSTEM");
+    unsetenv("LOOM_SERVE_PREFIX_SYSTEM_MIN");
+  }
+};
+
+class LargePrefixServiceTest : public PrefixServiceTest {
+ protected:
+  loom_serve_text_options_t ModelOptions() const override {
+    auto options = PrefixServiceTest::ModelOptions();
+    options.checkpoint_capacity = 0;
+    options.cache.prefix_capacity = 6;
+    return options;
+  }
+
+  loom_serve_text_service_options_t ServiceOptions() const override {
+    auto options = PrefixServiceTest::ServiceOptions();
+    options.prefix_cache_capacity = 6;
+    return options;
+  }
+};
+
+TEST_F(LargePrefixServiceTest, SystemPromptBoundarySharedAcrossFreshChats) {
+  ScopedSystemPrefixPause pause("2", "1", "1", "4");
+  Start(8);
+  // System prompt is 10 tokens (NOT a multiple of chunk size 8!).
+  const std::string sys = "abxabbxaxa";
+  const std::string user1 = "bbxaab";
+  const std::string user2 = "xabbba";
+
+  // Conversation 1 runs cold, captures shared system boundary at 10 and tail
+  // at 14.
+  const auto r1 = Read(Send(
+      Request(Message("system", sys) + "," + Message("user", user1), 2)));
+  ExpectResponse(r1, sys + user1, 2, 0);
+
+  // Conversation 2 has a completely different user message after the exact
+  // same 10-token system prompt: hits 10/16 on Turn 1 instead of chunk 8!
+  const auto r2 = Read(Send(
+      Request(Message("system", sys) + "," + Message("user", user2), 2)));
+  ExpectResponse(r2, sys + user2, 2, 10);
+
+  // Conversation 1 Turn 2 (forced replay) resumes at its 14-token tail and
+  // replaces its tail in place WITHOUT evicting or overwriting the shared
+  // 10-token system checkpoint.
+  const std::string reply1 = Content(r1) == "xx" ? "aa" : "xx";
+  const auto r1_t2 = Read(Send(Request(
+      Message("system", sys) + "," + Message("user", user1) + "," +
+          Message("assistant", reply1) + "," + Message("user", "ba"),
+      2)));
+  ExpectResponse(r1_t2, sys + user1 + reply1 + "#ba", 2, 14);
+
+  // Conversation 3 still hits the shared 10-token system checkpoint on Turn 1!
+  const std::string user3 = "aabxbb";
+  const auto r3 = Read(Send(
+      Request(Message("system", sys) + "," + Message("user", user3), 2)));
+  ExpectResponse(r3, sys + user3, 2, 10);
+}
+
+TEST_F(LargePrefixServiceTest, SystemPromptBoundaryDisabledFallsBackToChunks) {
+  ScopedSystemPrefixPause pause("2", "1", "0", "4");
+  Start(8);
+  const std::string sys = "abxabbxaxa";
+  const auto r1 = Read(Send(
+      Request(Message("system", sys) + "," + Message("user", "bbxaab"), 2)));
+  ExpectResponse(r1, sys + "bbxaab", 2, 0);
+  const auto r2 = Read(Send(
+      Request(Message("system", sys) + "," + Message("user", "xabbba"), 2)));
+  // Without system-boundary capture, falls back to chunk boundary 8.
+  ExpectResponse(r2, sys + "xabbba", 2, 8);
+}
+
+TEST_F(PrefixServiceTest, SharedSystemPromptSurvivesTailChurnAndReplacesChunk) {
+  // PrefixServiceTest has prefix_cache_capacity = 2.
+  // With 2 slots total:
+  // - Chat 1 captures chunk at 8, then SHARED at 10 (replaces chunk 8 in place,
+  //   using 1 slot!), then TAIL at 14 (uses slot 2).
+  // - Chat 2 shares system prompt (10), then captures TAIL at 14. Eviction
+  //   must evict Chat 1's TAIL (tier 1) rather than SHARED (tier 2)!
+  // - Chat 3 MUST still hit the SHARED 10-token system prompt!
+  ScopedSystemPrefixPause pause("2", "1", "1", "4");
+  Start(8);
+  const std::string sys = "abxabbxaxa";
+  const auto r1 = Read(Send(
+      Request(Message("system", sys) + "," + Message("user", "bbxaab"), 2)));
+  ExpectResponse(r1, sys + "bbxaab", 2, 0);
+
+  const auto r2 = Read(Send(
+      Request(Message("system", sys) + "," + Message("user", "xabbba"), 2)));
+  ExpectResponse(r2, sys + "xabbba", 2, 10);
+
+  const auto r3 = Read(Send(
+      Request(Message("system", sys) + "," + Message("user", "aabxbb"), 2)));
+  ExpectResponse(r3, sys + "aabxbb", 2, 10);
+
+  // Even after another unrelated conversation without this system prompt
+  // churns the tail slot, wait: an unrelated prompt touches slot 2 (TAIL)
+  // before touching SHARED (tier 2)!
+  const auto r_other =
+      Read(Send(Request(Message("user", "baxaxabbxabb"), 2)));
+  ExpectResponse(r_other, "baxaxabbxabb", 2, 0);
+
+  // Shared system prompt STILL survived in slot 0 despite 2-slot capacity!
+  const auto r4 = Read(Send(
+      Request(Message("system", sys) + "," + Message("user", "bbabxa"), 2)));
+  ExpectResponse(r4, sys + "bbabxa", 2, 10);
+}
+
 }  // namespace

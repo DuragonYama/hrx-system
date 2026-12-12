@@ -161,6 +161,11 @@ typedef struct loom_serve_text_chat_t {
   iree_host_size_t max_tokens;
   // Validated transport and usage options.
   loom_serve_text_chat_flags_t flags;
+  // Byte offset in prompt ending any leading system/developer preamble before
+  // the first non-system message, or zero if none.
+  iree_host_size_t system_prefix_bytes;
+  // Total messages parsed from the request.
+  iree_host_size_t message_count;
   // Declared tools borrowing the request body, independent of this turn's
   // choice.
   iree_string_view_t tool_schemas;

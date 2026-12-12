@@ -44,6 +44,8 @@ typedef struct loom_serve_text_input_t {
   iree_vm_buffer_t* history;
   // Consumed native positions preceding tokens.
   iree_host_size_t retained_count;
+  // Verified token boundary ending any leading system/developer prefix, or 0.
+  iree_host_size_t system_prefix_tokens;
 } loom_serve_text_input_t;
 
 // Releases compact tokens, media spans and the host history reference; accepts
