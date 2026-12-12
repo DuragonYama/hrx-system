@@ -94,6 +94,10 @@ typedef struct loom_serve_text_session_t {
     struct {
       // Owned immutable native IDs, moved from preparation at admission.
       iree_vm_buffer_t* storage;
+      // Owned checked image spans in prepared-input coordinates, or NULL.
+      loom_serve_text_media_span_t* media_spans;
+      // Number of checked image spans in media_spans.
+      iree_host_size_t media_span_count;
       // Number of appended input tokens after any exact-prefix reuse.
       iree_host_size_t count;
       // Token-array origin after exact-prefix reuse. Earlier replay IDs remain

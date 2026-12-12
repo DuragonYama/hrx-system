@@ -441,7 +441,8 @@ static iree_status_t loom_serve_text_prepare_media(
       !pending->input.retained_count && !pending->checkpoint) {
     service->pending.prepared.prefix = loom_serve_text_prefix_cache_find(
         &service->prefixes, &pending->chat, pending->input.count,
-        pending->input.tokens);
+        pending->input.tokens, pending->input.media_spans,
+        pending->input.media_span_count);
   }
   const iree_host_size_t consumed =
       service->pending.prepared.prefix ? service->pending.prepared.prefix->count

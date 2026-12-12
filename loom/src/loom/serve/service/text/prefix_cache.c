@@ -31,7 +31,7 @@ void loom_serve_text_prefix_cache_reset(loom_serve_text_prefix_cache_t* cache,
       loom_serve_text_checkpoint_release(entry->state);
     }
     iree_allocator_free(cache->host_allocator, entry->tokens);
-    loom_serve_text_chat_media_identity_deinitialize(&entry->media);
+    iree_allocator_free(cache->host_allocator, entry->media_spans);
     memset(entry, 0, sizeof(*entry));
   }
   cache->count = 0;
@@ -43,15 +43,93 @@ void loom_serve_text_prefix_cache_deinitialize(
   memset(cache, 0, sizeof(*cache));
 }
 
+static bool loom_serve_text_prefix_cache_media_matches(
+    const loom_serve_text_prefix_entry_t* entry,
+    const loom_serve_text_chat_t* chat,
+    const loom_serve_text_media_span_t* media_spans,
+    iree_host_size_t media_span_count) {
+  iree_host_size_t matched = 0;
+  for (iree_host_size_t i = 0; i < media_span_count; ++i) {
+    const loom_serve_text_media_span_t* span = &media_spans[i];
+    if ((iree_host_size_t)span->input_offset >= entry->count) {
+      break;
+    }
+    if (matched >= entry->media_span_count) {
+      return false;
+    }
+    const loom_serve_text_prefix_media_span_t* expected =
+        &entry->media_spans[matched];
+    const iree_host_size_t consumed =
+        iree_min((iree_host_size_t)span->input_count,
+                 entry->count - (iree_host_size_t)span->input_offset);
+    if (span->input_offset != expected->input_offset ||
+        consumed != expected->consumed_count || !chat ||
+        span->projection_index >= chat->projections.count ||
+        memcmp(chat->projections.values[span->projection_index]
+                   .identity_digest.bytes,
+               expected->identity_digest.bytes,
+               sizeof(expected->identity_digest.bytes)) != 0) {
+      return false;
+    }
+    ++matched;
+  }
+  return matched == entry->media_span_count;
+}
+
+static iree_status_t loom_serve_text_prefix_cache_media_copy(
+    const loom_serve_text_chat_t* chat, iree_host_size_t count,
+    const loom_serve_text_media_span_t* media_spans,
+    iree_host_size_t media_span_count, iree_allocator_t host_allocator,
+    loom_serve_text_prefix_media_span_t** out_spans,
+    iree_host_size_t* out_count) {
+  *out_spans = NULL;
+  *out_count = 0;
+  iree_host_size_t intersecting = 0;
+  for (iree_host_size_t i = 0; i < media_span_count; ++i) {
+    if ((iree_host_size_t)media_spans[i].input_offset >= count) {
+      break;
+    }
+    ++intersecting;
+  }
+  if (!intersecting) {
+    return iree_ok_status();
+  }
+  loom_serve_text_prefix_media_span_t* copy = NULL;
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc_array(
+      host_allocator, intersecting, sizeof(*copy), (void**)&copy));
+  for (iree_host_size_t i = 0; i < intersecting; ++i) {
+    const loom_serve_text_media_span_t* span = &media_spans[i];
+    if (!chat || span->projection_index >= chat->projections.count) {
+      iree_allocator_free(host_allocator, copy);
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "prefix media span projection index out of bounds");
+    }
+    copy[i] = (loom_serve_text_prefix_media_span_t){
+        .input_offset = span->input_offset,
+        .consumed_count = (uint32_t)iree_min(
+            (iree_host_size_t)span->input_count,
+            count - (iree_host_size_t)span->input_offset),
+        .identity_digest =
+            chat->projections.values[span->projection_index].identity_digest,
+    };
+  }
+  *out_spans = copy;
+  *out_count = intersecting;
+  return iree_ok_status();
+}
+
 loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_find(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
-    iree_host_size_t count, const int32_t* tokens) {
+    iree_host_size_t count, const int32_t* tokens,
+    const loom_serve_text_media_span_t* media_spans,
+    iree_host_size_t media_span_count) {
   loom_serve_text_prefix_entry_t* selected = NULL;
   for (iree_host_size_t i = 0; i < cache->capacity; ++i) {
     loom_serve_text_prefix_entry_t* entry = &cache->entries[i];
     if (entry->state && entry->count < count &&
         (!selected || entry->count > selected->count) &&
-        loom_serve_text_chat_media_identity_equal_chat(&entry->media, chat) &&
+        loom_serve_text_prefix_cache_media_matches(entry, chat, media_spans,
+                                                   media_span_count) &&
         !memcmp(entry->tokens, tokens, entry->count * sizeof(*tokens))) {
       selected = entry;
     }
@@ -69,7 +147,7 @@ void loom_serve_text_prefix_cache_release(
     loom_serve_text_prefix_entry_t* entry) {
   loom_serve_text_checkpoint_release(entry->state);
   iree_allocator_free(cache->host_allocator, entry->tokens);
-  loom_serve_text_chat_media_identity_deinitialize(&entry->media);
+  iree_allocator_free(cache->host_allocator, entry->media_spans);
   memset(entry, 0, sizeof(*entry));
   --cache->count;
 }
@@ -120,14 +198,15 @@ bool loom_serve_text_prefix_cache_evict(
 iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
     loom_serve_text_row_t* row, iree_host_size_t count, const int32_t* tokens,
-    iree_host_size_t extension_start, bool tail,
-    const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
-    loom_runtime_execution_frontier_t* out_frontier) {
+    const loom_serve_text_media_span_t* media_spans,
+    iree_host_size_t media_span_count, iree_host_size_t extension_start,
+    bool tail, const loom_serve_text_prefix_entry_t* protected_entry,
+    bool* out_evicted, loom_runtime_execution_frontier_t* out_frontier) {
   *out_evicted = false;
   *out_frontier = (loom_runtime_execution_frontier_t){0};
   // Include equality when checking ancestors; admission itself is strict.
-  loom_serve_text_prefix_entry_t* ancestor =
-      loom_serve_text_prefix_cache_find(cache, chat, count + 1, tokens);
+  loom_serve_text_prefix_entry_t* ancestor = loom_serve_text_prefix_cache_find(
+      cache, chat, count + 1, tokens, media_spans, media_span_count);
   loom_serve_text_prefix_entry_t* entry = NULL;
   if (tail) {
     if (ancestor && ancestor->count == count) {
@@ -160,9 +239,11 @@ iree_status_t loom_serve_text_prefix_cache_submit(
       cache->host_allocator,
       iree_make_const_byte_span(tokens, count * sizeof(*tokens)),
       (void**)&copy));
-  loom_serve_text_chat_media_identity_t media = {0};
-  iree_status_t status = loom_serve_text_chat_media_identity_initialize(
-      chat, cache->host_allocator, &media);
+  loom_serve_text_prefix_media_span_t* prefix_media_spans = NULL;
+  iree_host_size_t prefix_media_span_count = 0;
+  iree_status_t status = loom_serve_text_prefix_cache_media_copy(
+      chat, count, media_spans, media_span_count, cache->host_allocator,
+      &prefix_media_spans, &prefix_media_span_count);
   if (!iree_status_is_ok(status)) {
     iree_allocator_free(cache->host_allocator, copy);
     return status;
@@ -175,13 +256,14 @@ iree_status_t loom_serve_text_prefix_cache_submit(
   if (iree_status_is_ok(status) && entry->state) {
     entry->tokens = copy;
     entry->count = count;
-    entry->media = media;
+    entry->media_spans = prefix_media_spans;
+    entry->media_span_count = prefix_media_span_count;
     entry->tail = tail;
     loom_serve_text_prefix_cache_touch(cache, entry);
     ++cache->count;
   } else {
     iree_allocator_free(cache->host_allocator, copy);
-    loom_serve_text_chat_media_identity_deinitialize(&media);
+    iree_allocator_free(cache->host_allocator, prefix_media_spans);
   }
   return status;
 }
