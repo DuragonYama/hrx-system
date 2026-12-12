@@ -208,6 +208,10 @@ iree_status_t loom_serve_text_chat_initialize(
     loom_serve_text_chat_t* out_chat);
 void loom_serve_text_chat_deinitialize(loom_serve_text_chat_t* chat);
 
+// Releases retained compressed image buffers early once projection is complete
+// or bypassed by prefix reuse; idempotent with chat_deinitialize.
+void loom_serve_text_chat_release_image_inputs(loom_serve_text_chat_t* chat);
+
 // Source output phase. Final text releases incomplete marker prefixes; complete
 // tool syntax remains withheld for structured parsing in either phase.
 typedef enum loom_serve_text_chat_output_phase_e {
