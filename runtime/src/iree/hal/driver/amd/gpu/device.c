@@ -7,6 +7,7 @@
 #include "iree/hal/driver/amd/gpu/device.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "iree/async/frontier_tracker.h"
 #include "iree/async/notification.h"
@@ -239,6 +240,37 @@ typedef struct iree_hal_amd_gpu_device_t {
 
 static const iree_hal_device_vtable_t iree_hal_amd_gpu_device_vtable;
 
+// A code publication that outlives this budget is reported as DEADLINE_EXCEEDED
+// from the publication wait; the default 600 s covers cold, contended JIT of
+// large gfx1151 kernels. Values outside 1..3600000 ms are ignored so
+// HRX_CODE_PUBLICATION_TIMEOUT_MS can still override the default.
+static uint32_t iree_hal_amd_gpu_device_code_publication_timeout_ms(void) {
+  const uint32_t default_ms = 600000;
+  const uint32_t max_ms = 3600000;
+  const char* value = getenv("HRX_CODE_PUBLICATION_TIMEOUT_MS");
+  if (value == NULL) {
+    return default_ms;
+  }
+  const iree_string_view_t text =
+      iree_string_view_trim(iree_make_cstring_view(value));
+  if (iree_string_view_is_empty(text)) {
+    return default_ms;
+  }
+  uint32_t parsed = 0;
+  for (iree_host_size_t i = 0; i < text.size; ++i) {
+    const char ch = text.data[i];
+    if (ch < '0' || ch > '9') {
+      return default_ms;
+    }
+    const uint32_t digit = (uint32_t)(ch - '0');
+    if (parsed > (max_ms - digit) / 10u) {
+      return default_ms;
+    }
+    parsed = parsed * 10u + digit;
+  }
+  return parsed == 0 ? default_ms : parsed;
+}
+
 void iree_hal_amd_gpu_device_options_initialize(
     iree_hal_amd_gpu_device_options_t* out_options) {
   *out_options = (iree_hal_amd_gpu_device_options_t){
@@ -246,7 +278,8 @@ void iree_hal_amd_gpu_device_options_initialize(
       .queue_count = 4,
       .host_numa_node = UINT32_MAX,
       .completion_spin_ns = 1000000000,
-      .code_publication_timeout_ms = 60000,
+      .code_publication_timeout_ms =
+          iree_hal_amd_gpu_device_code_publication_timeout_ms(),
       .failure_timeout_ms = 30000,
       .queue = {.ring_byte_length = 0,
                 .retirement_capacity = 256,
