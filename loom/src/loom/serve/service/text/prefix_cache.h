@@ -32,6 +32,9 @@ typedef struct loom_serve_text_prefix_entry_t {
   uint64_t serial;
   // Prepared requests borrowing this immutable record across media work.
   iree_host_size_t pending;
+  // Captured at a prompt-end pause rather than a chunk boundary. A later
+  // prompt-end capture extending this history may take over its record.
+  bool tail;
 } loom_serve_text_prefix_entry_t;
 
 typedef struct loom_serve_text_prefix_cache_t {
@@ -117,10 +120,14 @@ void loom_serve_text_prefix_request_initialize(
 // a zero frontier means no submitted pin. Any frontier must retire before
 // lookup, eviction or further model mutation. Failure leaves accepted native
 // ownership with the outer model.
+// A tail capture records a prompt-end frontier that a client's next turn is
+// expected to extend. It ignores capture_start and extension_start: unless an
+// equal frontier is retained, it replaces an unborrowed tail ancestor of the
+// same history, else a free record, else the oldest unprotected entry.
 iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
     loom_serve_text_row_t* row, iree_host_size_t count, const int32_t* tokens,
-    iree_host_size_t capture_start, iree_host_size_t extension_start,
+    iree_host_size_t capture_start, iree_host_size_t extension_start, bool tail,
     loom_serve_text_prefix_request_t* request,
     const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
     loom_runtime_execution_frontier_t* out_frontier);

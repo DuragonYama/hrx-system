@@ -86,12 +86,19 @@ static void loom_serve_text_epoch_prepare_first_ready(
   for (iree_host_size_t i = 0; i < count; ++i) {
     const iree_host_size_t minimum = first[i].token_count;
     iree_host_size_t available = rows[i].input_count;
+    iree_host_size_t expansion_limit = rows[i].input_pause;
     if (!available) {
       available = minimum;
+      expansion_limit = 0;
     } else if (retain_continuation && available > minimum) {
       --available;
+      // Reduced planning admits a one-token continuation floor before the
+      // pause; leave room so the continuation never crosses input_pause.
+      if (expansion_limit > minimum) {
+        --expansion_limit;
+      }
     }
-    ready[i] = (loom_serve_ready_span_t){available, minimum};
+    ready[i] = (loom_serve_ready_span_t){available, minimum, expansion_limit};
   }
 }
 
@@ -147,7 +154,13 @@ static bool loom_serve_text_epoch_prepare_continuation_ready(
     const iree_host_size_t remaining_input =
         row->input_count ? row->input_count - span->token_count : 0;
     if (remaining_input) {
-      ready[i] = (loom_serve_ready_span_t){remaining_input, 1};
+      // A row pausing for a prefix checkpoint retires exactly there before its
+      // prompt continues, so the owner can capture that frontier.
+      if (!row->input_pause || span->token_count < row->input_pause) {
+        ready[i] = (loom_serve_ready_span_t){
+            remaining_input, 1,
+            row->input_pause ? row->input_pause - span->token_count : 0};
+      }
     } else {
       const bool proposes = !row->input_count && row->output_count &&
                             options->draft_depth && span->token_count == width;
