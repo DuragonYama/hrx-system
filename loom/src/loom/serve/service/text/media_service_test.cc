@@ -648,6 +648,7 @@ class PrefixMediaServiceTest : public MediaServiceTest {
   void SetUp() override {
     setenv("LOOM_SERVE_PREFIX_TAIL", "2", 1);
     setenv("LOOM_SERVE_PREFIX_TAIL_MIN", "1", 1);
+    setenv("LOOM_SERVE_PREFIX_COALESCE_MIN", "4", 1);
     MediaServiceTest::SetUp();
   }
 
@@ -655,6 +656,7 @@ class PrefixMediaServiceTest : public MediaServiceTest {
     MediaServiceTest::TearDown();
     unsetenv("LOOM_SERVE_PREFIX_TAIL");
     unsetenv("LOOM_SERVE_PREFIX_TAIL_MIN");
+    unsetenv("LOOM_SERVE_PREFIX_COALESCE_MIN");
   }
 
   std::string RunRequest(const std::string& body) {
@@ -763,6 +765,55 @@ TEST_F(PrefixMediaServiceTest, SecondImageInLaterTurnReusesFirstImagePrefix) {
   // The test projector encodes cohort width in the feature value: Feature(11)
   // (rather than Feature(13) for a 2-image batch) proves only img2 ran.
   (void)commands_after_first;
+}
+
+TEST_F(PrefixMediaServiceTest, DistinctImageInSharedTextPrefixDoesNotCoalesce) {
+  if (!loom_serve_media_image_codec(LOOM_SERVE_MEDIA_IMAGE_FORMAT_PAM)) {
+    return;
+  }
+  // Both requests share identical text tokens ("abx" + image + "abbxab"), with
+  // the image placed at token offset 3 (< coalesce_min = 4) and distinct image
+  // payloads (kPam vs kAlphaPam).
+  const std::string img1 =
+      ImageMessage("abx", "image/x-portable-arbitrarymap", kPam, "low",
+                   "abbxab");
+  const std::string img2 =
+      ImageMessage("abx", "image/x-portable-arbitrarymap", kAlphaPam, "low",
+                   "abbxab");
+
+  // Admit req1 into active PREFILL first so req2 arrives while req1 is an
+  // active prefilling leader.
+  const int c1 = Send(Request(img1, 2));
+  loom_serve_http_claim_t* conn1 = nullptr;
+  ASSERT_NO_FATAL_FAILURE(Accept(c1, interface_, &conn1));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] {
+    const auto s = interface_.snapshot(interface_.runtime.self);
+    return std::string(s.phase) == "execute" && s.active_requests == 1u;
+  }));
+
+  // Req2 shares the same token IDs on [0, 4) but has a distinct image digest at
+  // offset 3; it must NOT coalesce behind req1 and must produce its own image
+  // output with zero cached tokens.
+  const int c2 = Send(Request(img2, 2));
+  loom_serve_http_claim_t* conn2 = nullptr;
+  ASSERT_NO_FATAL_FAILURE(Accept(c2, interface_, &conn2));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
+
+  const std::string r1 = Read(c1);
+  const std::string r2 = Read(c2);
+  Oracle o1;
+  o1.Consume("abx");
+  o1.Consume(Feature(511));
+  o1.Consume("abbxab");
+  EXPECT_EQ(Content(r1), Complete(o1, 2));
+  EXPECT_EQ(CachedTokens(r1), 0u);
+
+  Oracle o2;
+  o2.Consume("abx");
+  o2.Consume(Feature(11));
+  o2.Consume("abbxab");
+  EXPECT_EQ(Content(r2), Complete(o2, 2));
+  EXPECT_EQ(CachedTokens(r2), 0u);
 }
 
 }  // namespace

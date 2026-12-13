@@ -219,7 +219,16 @@ iree_status_t loom_serve_text_pending_queue_admit(
   loom_serve_text_media_request_begin(pending->media);
   loom_serve_text_chat_release_image_inputs(&request.chat);
   const iree_host_size_t queue_rank = queue->admission.cursor;
-  loom_serve_text_admission_acquired(&queue->admission);
+  bool coalesced_only = true;
+  for (iree_host_size_t i = 0; i < queue->admission.cursor; ++i) {
+    if (!queue->values[i]->prefix_coalesced) {
+      coalesced_only = false;
+      break;
+    }
+  }
+  if (!coalesced_only) {
+    loom_serve_text_admission_acquired(&queue->admission);
+  }
   const iree_host_size_t overtakes = queue->admission.overtakes;
   const iree_duration_t prepare_duration = pending->prepare_duration;
   loom_serve_text_session_cache_entry_t* cached = queue->prepared.cached;

@@ -552,6 +552,177 @@ static iree_host_size_t loom_serve_text_prefix_pause_remaining(
   return tail_pause > offset ? tail_pause - offset : 0;
 }
 
+static bool loom_serve_text_prefix_media_matches_prefix(
+    const loom_serve_text_chat_t* lhs_chat,
+    const loom_serve_text_media_span_t* lhs_spans,
+    iree_host_size_t lhs_span_count, const loom_serve_text_chat_t* rhs_chat,
+    const loom_serve_text_media_span_t* rhs_spans,
+    iree_host_size_t rhs_span_count, iree_host_size_t length) {
+  iree_host_size_t matched = 0;
+  for (iree_host_size_t i = 0; i < lhs_span_count; ++i) {
+    const loom_serve_text_media_span_t* lhs = &lhs_spans[i];
+    if ((iree_host_size_t)lhs->input_offset >= length) {
+      break;
+    }
+    if (matched >= rhs_span_count) {
+      return false;
+    }
+    const loom_serve_text_media_span_t* rhs = &rhs_spans[matched];
+    if ((iree_host_size_t)rhs->input_offset >= length) {
+      return false;
+    }
+    const iree_host_size_t lhs_consumed =
+        iree_min((iree_host_size_t)lhs->input_count,
+                 length - (iree_host_size_t)lhs->input_offset);
+    const iree_host_size_t rhs_consumed =
+        iree_min((iree_host_size_t)rhs->input_count,
+                 length - (iree_host_size_t)rhs->input_offset);
+    if (lhs->input_offset != rhs->input_offset ||
+        lhs_consumed != rhs_consumed || !lhs_chat || !rhs_chat ||
+        lhs->projection_index >= lhs_chat->projections.count ||
+        rhs->projection_index >= rhs_chat->projections.count ||
+        memcmp(lhs_chat->projections.values[lhs->projection_index]
+                   .identity_digest.bytes,
+               rhs_chat->projections.values[rhs->projection_index]
+                   .identity_digest.bytes,
+               sizeof(lhs_chat->projections.values[0]
+                          .identity_digest.bytes)) != 0) {
+      return false;
+    }
+    ++matched;
+  }
+  return matched >= rhs_span_count ||
+         (iree_host_size_t)rhs_spans[matched].input_offset >= length;
+}
+
+static bool loom_serve_text_is_eligible_prefix_leader(
+    const loom_serve_text_session_t* leader) {
+  return leader->request.consumer.self &&
+         leader->request.phase == LOOM_SERVE_TEXT_REQUEST_PREFILL &&
+         leader->request.retained_count == leader->request.input.origin &&
+         !leader->request.diagnostic.code &&
+         !leader->request.publication.diagnostic.code &&
+         leader->request.input.storage &&
+         leader->request.consumer.vtable->is_open(
+             leader->request.consumer.self) &&
+         !leader->request.consumer.vtable->is_blocked(
+             leader->request.consumer.self);
+}
+
+bool loom_serve_text_has_prefix_leader(
+    loom_serve_text_service_t* service,
+    const loom_serve_text_pending_request_t* pending) {
+  if (!service->prefixes.capacity || !service->prefix_pause.coalesce_minimum ||
+      service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE ||
+      pending->continuation.session || pending->replay_prefix ||
+      pending->input.retained_count || pending->checkpoint ||
+      !pending->input.tokens) {
+    return false;
+  }
+  const iree_host_size_t coalesce_min = iree_max(
+      service->prefix_pause.coalesce_minimum, service->pool.geometry.block_size);
+  if (pending->input.count <= coalesce_min) {
+    return false;
+  }
+  // Only defer when an active in-flight leader is genuinely prefilling a
+  // capturable prompt; queued requests never wait on each other.
+  bool has_active_prefill = false;
+  for (iree_host_size_t i = 0; i < service->row_count; ++i) {
+    if (loom_serve_text_is_eligible_prefix_leader(service->sessions[i])) {
+      has_active_prefill = true;
+      break;
+    }
+  }
+  if (!has_active_prefill) {
+    return false;
+  }
+  const loom_serve_text_prefix_entry_t* existing =
+      loom_serve_text_prefix_cache_find(
+          &service->prefixes, &pending->chat, pending->input.count,
+          pending->input.tokens, pending->input.media_spans,
+          pending->input.media_span_count);
+  const iree_host_size_t consumed = existing ? existing->count : 0;
+  if (pending->input.count <= consumed + coalesce_min) {
+    return false;
+  }
+  const iree_host_size_t window = service->scheduling.chunk_size *
+                                  service->scheduling.continuation_epochs;
+  for (iree_host_size_t i = 0; i < service->row_count; ++i) {
+    const loom_serve_text_session_t* leader = service->sessions[i];
+    if (!loom_serve_text_is_eligible_prefix_leader(leader)) {
+      continue;
+    }
+    const iree_host_size_t leader_origin = leader->request.input.origin;
+    const iree_host_size_t leader_pos =
+        leader_origin + leader->request.input.offset;
+    const iree_host_size_t leader_total =
+        leader_origin + leader->request.input.count;
+    if (leader_total <= 1) {
+      continue;
+    }
+    const iree_host_size_t max_common =
+        iree_min(leader_total, pending->input.count) - 1;
+    if (max_common <= leader_pos || max_common < consumed + coalesce_min) {
+      continue;
+    }
+    // Find the earliest future capture boundary of `leader` in
+    // (leader_pos, max_common] that meaningfully extends beyond `consumed`.
+    iree_host_size_t target = 0;
+    const iree_host_size_t sys_pause =
+        loom_serve_text_prefix_system_pause(service, leader);
+    if (sys_pause) {
+      const iree_host_size_t abs_sys = leader_origin + sys_pause;
+      if (abs_sys > leader_pos && abs_sys <= max_common &&
+          abs_sys >= consumed + coalesce_min) {
+        target = abs_sys;
+      }
+    }
+    const iree_host_size_t tail_pause =
+        loom_serve_text_prefix_tail_pause(service, leader);
+    if (tail_pause) {
+      const iree_host_size_t abs_tail = leader_origin + tail_pause;
+      if (abs_tail > leader_pos && abs_tail <= max_common &&
+          abs_tail >= consumed + coalesce_min) {
+        target = target ? iree_min(target, abs_tail) : abs_tail;
+      }
+    }
+    if (window) {
+      const iree_host_size_t capture_start =
+          leader_origin + iree_min(leader->request.input.count, window);
+      const iree_host_size_t chunk_min =
+          leader->request.prefix.created.entry || leader_origin > 0
+              ? iree_max(capture_start,
+                         leader_total - iree_min(leader_total, window))
+              : capture_start;
+      if (chunk_min < leader_total && chunk_min <= max_common) {
+        const iree_host_size_t chunk_target = iree_max(
+            iree_max(consumed + coalesce_min, leader_pos + 1), chunk_min);
+        if (chunk_target <= max_common) {
+          target = target ? iree_min(target, chunk_target) : chunk_target;
+        }
+      }
+    }
+    if (!target) {
+      continue;
+    }
+    const int32_t* leader_tokens =
+        iree_vm_buffer_const_data(leader->request.input.storage);
+    if (memcmp(leader_tokens, pending->input.tokens,
+               target * sizeof(*leader_tokens)) != 0) {
+      continue;
+    }
+    if (!loom_serve_text_prefix_media_matches_prefix(
+            &leader->request.chat, leader->request.input.media_spans,
+            leader->request.input.media_span_count, &pending->chat,
+            pending->input.media_spans, pending->input.media_span_count,
+            target)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 // Delivery owns a published slot and a staging slot. An empty stage permits
 // another epoch even while the preceding output is unread. A full stage behind
 // a stalled consumer pauses only that row; cancellation waits for retirement.
@@ -1401,7 +1572,9 @@ iree_status_t loom_serve_text_service_allocate(
                        .system_enabled = loom_serve_text_environment_size(
                            "LOOM_SERVE_PREFIX_SYSTEM", 1),
                        .system_minimum = loom_serve_text_environment_size(
-                           "LOOM_SERVE_PREFIX_SYSTEM_MIN", 256)},
+                           "LOOM_SERVE_PREFIX_SYSTEM_MIN", 256),
+                       .coalesce_minimum = loom_serve_text_environment_size(
+                           "LOOM_SERVE_PREFIX_COALESCE_MIN", 1024)},
       .pool = {.geometry = loom_serve_text_model_pool_usage(model)},
       .scheduling = {
           .model_mode = model_mode,
